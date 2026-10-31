@@ -31,6 +31,11 @@ public sealed class CommercialDocumentRepository
                        JOIN Documents invoice ON invoice.Id = link.InvoiceDocumentId
                        WHERE link.DeliveryDocumentId = d.Id
                          AND invoice.IsValidated = 0
+                   ) THEN 1 ELSE 0 END,
+                   CASE WHEN d.DocumentType = 'Invoice' AND EXISTS (
+                       SELECT 1
+                       FROM InvoiceDeliveryLinks link
+                       WHERE link.InvoiceDocumentId = d.Id
                    ) THEN 1 ELSE 0 END
             FROM Documents d
             LEFT JOIN DocumentLines l ON l.DocumentId = d.Id
@@ -41,9 +46,9 @@ public sealed class CommercialDocumentRepository
                OR EXISTS (
                    SELECT 1
                    FROM DocumentLines familyLine
-                   JOIN Articles article ON article.Code = familyLine.ArticleCode
+                   LEFT JOIN Articles article ON article.Code = familyLine.ArticleCode
                    WHERE familyLine.DocumentId = d.Id
-                     AND article.FamilyCode LIKE $pattern
+                     AND COALESCE(NULLIF(familyLine.FamilyCode, ''), article.FamilyCode) LIKE $pattern
                )
             GROUP BY d.Id
             ORDER BY d.DocumentDate DESC, d.Id DESC;
@@ -67,7 +72,8 @@ public sealed class CommercialDocumentRepository
                 TotalVat = Convert.ToDecimal(reader.GetValue(7)),
                 IsValidated = reader.GetInt64(8) != 0,
                 IsInvoiced = reader.GetInt64(9) != 0,
-                HasDraftInvoice = reader.GetInt64(10) != 0
+                HasDraftInvoice = reader.GetInt64(10) != 0,
+                IsInvoiceFromDeliveryNotes = reader.GetInt64(11) != 0
             });
         }
 
@@ -157,7 +163,8 @@ public sealed class CommercialDocumentRepository
             update.Transaction = transaction;
             update.CommandText = """
                 UPDATE Documents
-                SET DocumentDate = $date,
+                SET Number = $number,
+                    DocumentDate = $date,
                     ClientCode = $clientCode,
                     ClientName = $clientName,
                     ClientAddress = $address,
@@ -168,6 +175,9 @@ public sealed class CommercialDocumentRepository
                     ClientShowPrices = $showPrices
                 WHERE Id = $id AND IsValidated = 0;
                 """;
+            update.Parameters.AddWithValue("$number", string.IsNullOrWhiteSpace(document.Number)
+                ? current.Number
+                : document.Number.Trim());
             update.Parameters.AddWithValue("$date", document.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
             update.Parameters.AddWithValue("$clientCode", document.Client.Code);
             update.Parameters.AddWithValue("$clientName", document.Client.Name);
@@ -183,6 +193,7 @@ public sealed class CommercialDocumentRepository
                 throw new InvalidOperationException("Le document n'existe plus en brouillon.");
             }
         }
+        document.Number = string.IsNullOrWhiteSpace(document.Number) ? current.Number : document.Number.Trim();
 
         using (var deleteLines = connection.CreateCommand())
         {
@@ -193,6 +204,56 @@ public sealed class CommercialDocumentRepository
         }
 
         InsertLines(connection, transaction, document.Id, document.Lines);
+        transaction.Commit();
+    }
+
+    public void UpdateDraftDocumentNumber(int documentId, string suffix)
+    {
+        if (documentId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(documentId));
+        }
+        if (string.IsNullOrWhiteSpace(suffix) || suffix.Length > 20 || suffix.Any(character => !char.IsAsciiDigit(character)))
+        {
+            throw new ArgumentException("Le suffixe du numéro doit contenir uniquement des chiffres.", nameof(suffix));
+        }
+
+        using var connection = Database.OpenConnection();
+        using var transaction = connection.BeginTransaction();
+        using var currentCommand = connection.CreateCommand();
+        currentCommand.Transaction = transaction;
+        currentCommand.CommandText = """
+            SELECT Number
+            FROM Documents
+            WHERE Id = $id AND IsValidated = 0;
+            """;
+        currentCommand.Parameters.AddWithValue("$id", documentId);
+        var currentNumber = currentCommand.ExecuteScalar()?.ToString();
+        if (string.IsNullOrEmpty(currentNumber))
+        {
+            throw new InvalidOperationException("Le document n'existe plus en brouillon.");
+        }
+
+        var separatorIndex = currentNumber.LastIndexOf('-');
+        if (separatorIndex < 0)
+        {
+            throw new InvalidOperationException("Le numéro de brouillon n'a pas le format attendu.");
+        }
+        var newNumber = $"{currentNumber[..(separatorIndex + 1)]}{suffix}";
+
+        using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = """
+            UPDATE Documents
+            SET Number = $number
+            WHERE Id = $id AND IsValidated = 0;
+            """;
+        update.Parameters.AddWithValue("$number", newNumber);
+        update.Parameters.AddWithValue("$id", documentId);
+        if (update.ExecuteNonQuery() != 1)
+        {
+            throw new InvalidOperationException("Le document n'existe plus en brouillon.");
+        }
         transaction.Commit();
     }
 
@@ -229,41 +290,6 @@ public sealed class CommercialDocumentRepository
         return invoice.Id;
     }
 
-    public void UpdateDraftInvoiceSettings(
-        int invoiceId,
-        DateTime invoiceDate,
-        string paymentTerms,
-        decimal billingFeeHt,
-        decimal feeVatRate)
-    {
-        if (billingFeeHt < 0 || feeVatRate is < 0 or > 100)
-        {
-            throw new ArgumentOutOfRangeException(nameof(billingFeeHt), "Les frais et le taux de TVA doivent être positifs et valides.");
-        }
-
-        using var connection = Database.OpenConnection();
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            UPDATE Documents
-            SET DocumentDate = $date,
-                PaymentTerms = $paymentTerms,
-                BillingFeeHt = $billingFee,
-                FeeVatRate = $vatRate
-            WHERE Id = $id
-              AND DocumentType = 'Invoice'
-              AND IsValidated = 0;
-            """;
-        command.Parameters.AddWithValue("$date", invoiceDate.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
-        command.Parameters.AddWithValue("$paymentTerms", paymentTerms.Trim());
-        command.Parameters.AddWithValue("$billingFee", billingFeeHt);
-        command.Parameters.AddWithValue("$vatRate", feeVatRate);
-        command.Parameters.AddWithValue("$id", invoiceId);
-        if (command.ExecuteNonQuery() != 1)
-        {
-            throw new InvalidOperationException("La facture n'existe pas ou est déjà validée.");
-        }
-    }
-
     public string ValidateDocument(int documentId)
     {
         using var connection = Database.OpenConnection();
@@ -282,43 +308,6 @@ public sealed class CommercialDocumentRepository
         }
         transaction.Commit();
         return document.Number;
-    }
-
-    public int GetNextInvoiceNumber(int year)
-    {
-        using var connection = Database.OpenConnection();
-        return GetNextNumber(connection, null, CommercialDocumentType.Invoice, year);
-    }
-
-    public void SetNextInvoiceNumber(int year, int nextNumber)
-    {
-        if (nextNumber < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(nextNumber), "Le prochain numéro doit être supérieur à zéro.");
-        }
-
-        using var connection = Database.OpenConnection();
-        using var transaction = connection.BeginTransaction();
-        var highestUsedNumber = GetHighestUsedNumber(connection, transaction, CommercialDocumentType.Invoice, year);
-        if (nextNumber <= highestUsedNumber)
-        {
-            throw new InvalidOperationException(
-                $"Le prochain numéro doit être supérieur au dernier numéro déjà utilisé ({highestUsedNumber}).");
-        }
-
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            INSERT INTO DocumentSequences (DocumentType, CalendarYear, LastNumber)
-            VALUES ($type, $year, $lastNumber)
-            ON CONFLICT(DocumentType, CalendarYear)
-            DO UPDATE SET LastNumber = excluded.LastNumber;
-            """;
-        command.Parameters.AddWithValue("$type", CommercialDocumentType.Invoice.ToString());
-        command.Parameters.AddWithValue("$year", year);
-        command.Parameters.AddWithValue("$lastNumber", nextNumber - 1);
-        command.ExecuteNonQuery();
-        transaction.Commit();
     }
 
     private static CommercialDocument LoadDocument(
@@ -358,7 +347,7 @@ public sealed class CommercialDocumentRepository
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            SELECT ArticleCode, Designation, Quantity, UnitPriceHt, VatRate
+            SELECT ArticleCode, FamilyCode, Designation, Quantity, UnitPriceHt, VatRate
             FROM DocumentLines
             WHERE DocumentId = $id
             ORDER BY Position;
@@ -370,10 +359,11 @@ public sealed class CommercialDocumentRepository
             document.Lines.Add(new CommercialDocumentLine
             {
                 ArticleCode = reader.GetString(0),
-                Designation = reader.GetString(1),
-                Quantity = Convert.ToDecimal(reader.GetValue(2)),
-                UnitPriceHt = Convert.ToDecimal(reader.GetValue(3)),
-                VatRate = Convert.ToDecimal(reader.GetValue(4))
+                FamilyCode = reader.GetString(1),
+                Designation = reader.GetString(2),
+                Quantity = Convert.ToDecimal(reader.GetValue(3)),
+                UnitPriceHt = Convert.ToDecimal(reader.GetValue(4)),
+                VatRate = Convert.ToDecimal(reader.GetValue(5))
             });
         }
     }
@@ -443,7 +433,9 @@ public sealed class CommercialDocumentRepository
         idCommand.Transaction = transaction;
         idCommand.CommandText = "SELECT last_insert_rowid();";
         document.Id = Convert.ToInt32(idCommand.ExecuteScalar());
-        document.Number = $"BROUILLON-{GetPrefix(document.Type)}-{document.Id:D6}";
+        document.Number = string.IsNullOrWhiteSpace(document.Number)
+            ? $"BROUILLON-{GetPrefix(document.Type)}-{document.Id:D6}"
+            : document.Number.Trim();
         using var numberCommand = connection.CreateCommand();
         numberCommand.Transaction = transaction;
         numberCommand.CommandText = "UPDATE Documents SET Number = $number WHERE Id = $id;";
@@ -464,13 +456,14 @@ public sealed class CommercialDocumentRepository
         command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO DocumentLines
-                (DocumentId, Position, ArticleCode, Designation, Quantity, UnitPriceHt, VatRate)
+                (DocumentId, Position, ArticleCode, FamilyCode, Designation, Quantity, UnitPriceHt, VatRate)
             VALUES
-                ($documentId, $position, $articleCode, $designation, $quantity, $unitPrice, $vatRate);
+                ($documentId, $position, $articleCode, $familyCode, $designation, $quantity, $unitPrice, $vatRate);
             """;
         command.Parameters.AddWithValue("$documentId", documentId);
         var positionParameter = command.Parameters.Add("$position", SqliteType.Integer);
         var codeParameter = command.Parameters.Add("$articleCode", SqliteType.Text);
+        var familyParameter = command.Parameters.Add("$familyCode", SqliteType.Text);
         var designationParameter = command.Parameters.Add("$designation", SqliteType.Text);
         var quantityParameter = command.Parameters.Add("$quantity", SqliteType.Real);
         var priceParameter = command.Parameters.Add("$unitPrice", SqliteType.Real);
@@ -481,6 +474,7 @@ public sealed class CommercialDocumentRepository
             var line = lines[position];
             positionParameter.Value = startingPosition + position;
             codeParameter.Value = line.ArticleCode;
+            familyParameter.Value = line.FamilyCode;
             designationParameter.Value = line.Designation;
             quantityParameter.Value = line.Quantity;
             priceParameter.Value = line.UnitPriceHt;
@@ -619,6 +613,23 @@ public sealed class CommercialDocumentRepository
         CommercialDocumentType type,
         int year)
     {
+        if (type == CommercialDocumentType.Invoice)
+        {
+            var nextInvoiceNumber = GetNextInvoiceNumber(connection, transaction);
+            using var invoiceSequence = connection.CreateCommand();
+            invoiceSequence.Transaction = transaction;
+            invoiceSequence.CommandText = """
+                INSERT INTO DocumentSequences (DocumentType, CalendarYear, LastNumber)
+                VALUES ($type, 0, $lastNumber)
+                ON CONFLICT(DocumentType, CalendarYear)
+                DO UPDATE SET LastNumber = excluded.LastNumber;
+                """;
+            invoiceSequence.Parameters.AddWithValue("$type", type.ToString());
+            invoiceSequence.Parameters.AddWithValue("$lastNumber", nextInvoiceNumber);
+            invoiceSequence.ExecuteNonQuery();
+            return $"{GetPrefix(type)}-{nextInvoiceNumber:D5}";
+        }
+
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
@@ -632,6 +643,62 @@ public sealed class CommercialDocumentRepository
         command.ExecuteNonQuery();
         var next = GetHighestSequenceNumber(connection, transaction, type, year);
         return $"{GetPrefix(type)}-{year}-{next:D5}";
+    }
+
+    private static int GetNextInvoiceNumber(
+        SqliteConnection connection,
+        SqliteTransaction? transaction)
+    {
+        return Math.Max(
+            GetHighestInvoiceSequenceNumber(connection, transaction),
+            GetHighestUsedInvoiceNumber(connection, transaction)) + 1;
+    }
+
+    private static int GetHighestInvoiceSequenceNumber(
+        SqliteConnection connection,
+        SqliteTransaction? transaction)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT COALESCE(MAX(LastNumber), 0)
+            FROM DocumentSequences
+            WHERE DocumentType = 'Invoice';
+            """;
+        return Convert.ToInt32(command.ExecuteScalar());
+    }
+
+    private static int GetHighestUsedInvoiceNumber(
+        SqliteConnection connection,
+        SqliteTransaction? transaction)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT Number
+            FROM Documents
+            WHERE DocumentType = 'Invoice' AND IsValidated = 1;
+            """;
+        using var reader = command.ExecuteReader();
+        var highest = 0;
+        while (reader.Read())
+        {
+            highest = Math.Max(highest, ParseInvoiceNumber(reader.GetString(0)));
+        }
+        return highest;
+    }
+
+    private static int ParseInvoiceNumber(string number)
+    {
+        var parts = number.Split('-');
+        var suffix = parts.Length == 2 && parts[0] == "FA"
+            ? parts[1]
+            : parts.Length == 3 && parts[0] == "FA" && parts[1].Length == 4
+                ? parts[2]
+                : string.Empty;
+        return int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            ? value
+            : 0;
     }
 
     private static int GetNextNumber(

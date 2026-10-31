@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Reflection;
+using GestionMsDos.Data;
 using GestionMsDos.Domain;
 using PdfSharp.Drawing;
 using PdfSharp.Fonts;
@@ -19,6 +20,7 @@ public static class CommercialDocumentPdfGenerator
 
     public static void Save(CommercialDocument document, string filePath)
     {
+        var settings = new DocumentOutputSettingsRepository().Get();
         using var template = Assembly.GetExecutingAssembly()
             .GetManifestResourceStream("GestionMsDos.Resources.DocumentTemplate.pdf")
             ?? throw new InvalidOperationException("Le modèle PDF intégré est introuvable.");
@@ -26,32 +28,45 @@ public static class CommercialDocumentPdfGenerator
         var page = pdf.Pages[0];
         using var graphics = XGraphics.FromPdfPage(page, XGraphicsPdfPageOptions.Append);
 
-        DrawHeader(graphics, document);
-        DrawLines(graphics, document);
-        DrawTotals(graphics, document);
+        DrawHeader(graphics, document, settings);
+        DrawLines(graphics, document, settings);
+        DrawTotals(graphics, document, settings);
         pdf.Save(filePath);
     }
 
-    private static void DrawHeader(XGraphics graphics, CommercialDocument document)
+    private static void DrawHeader(XGraphics graphics, CommercialDocument document, DocumentOutputSettings settings)
     {
-        var bold = new XFont("Arial", 12, XFontStyleEx.Bold);
-        var regular = new XFont("Arial", 8, XFontStyleEx.Regular);
-        var title = document.Type switch
+        var titleFont = new XFont(
+            settings.FontFamily,
+            Math.Clamp((double)settings.FontSize + 5, 16, 18),
+            XFontStyleEx.Bold);
+        var dateFont = new XFont(
+            settings.FontFamily,
+            Math.Clamp((double)settings.FontSize + 3, 13, 15),
+            XFontStyleEx.Regular);
+        var clientFont = new XFont(
+            settings.FontFamily,
+            Math.Min(16, (double)settings.FontSize + 2),
+            XFontStyleEx.Regular);
+        var title = document.Type == CommercialDocumentType.Invoice
+            ? CommercialDocumentTitleFormatter.GetInvoiceTitle(document)
+            : document.Type switch
         {
-            CommercialDocumentType.Invoice => "FACTURE",
             CommercialDocumentType.CreditNote => "AVOIR",
             CommercialDocumentType.Quote => "DEVIS",
             _ => "BON DE LIVRAISON"
         };
-        if (!document.IsValidated)
+        DrawText(graphics, title, 70, 198, 270, 24, titleFont, XStringFormats.Center, settings.FontFamily);
+        if (document.Type != CommercialDocumentType.Invoice)
         {
-            title += " - BROUILLON";
+            DrawText(graphics, $"N° {document.Number}", 70, 220, 270, 18, dateFont, XStringFormats.Center, settings.FontFamily);
         }
-        DrawText(graphics, $"{title}  N° {document.Number}", 360, 202, 355, 17, bold, XStringFormats.Center);
-        DrawText(graphics, $"Date : {document.Date.ToString("d", FrenchCulture)}", 360, 219, 355, 14, regular, XStringFormats.Center);
+        DrawText(graphics, $"Date : {document.Date.ToString("d", FrenchCulture)}",
+            70, document.Type == CommercialDocumentType.Invoice ? 226 : 238,
+            270, 20, dateFont, XStringFormats.Center, settings.FontFamily);
 
         var client = document.Client;
-        var clientLines = new List<string> { client.Name };
+        var clientLines = new List<string> { client.Name, $"Code client : {client.Code}" };
         if (!string.IsNullOrWhiteSpace(client.Address))
         {
             clientLines.Add(client.Address);
@@ -61,11 +76,11 @@ public static class CommercialDocumentPdfGenerator
         {
             clientLines.Add(postalCity);
         }
-        if (!string.IsNullOrWhiteSpace(client.Siret))
+        if (document.Type != CommercialDocumentType.Invoice && !string.IsNullOrWhiteSpace(client.Siret))
         {
             clientLines.Add($"SIRET : {client.Siret}");
         }
-        if (!string.IsNullOrWhiteSpace(client.MobilePhone))
+        if (document.Type != CommercialDocumentType.Invoice && !string.IsNullOrWhiteSpace(client.MobilePhone))
         {
             clientLines.Add($"Tél. portable : {client.MobilePhone}");
         }
@@ -75,16 +90,22 @@ public static class CommercialDocumentPdfGenerator
             clientLines.Add($"Bons de livraison : {string.Join(", ", document.DeliveryNoteNumbers)}");
         }
 
+        const double clientTextTop = 217;
+        var availableClientHeight = 351d - clientTextTop;
+        var clientLineHeight = Math.Min(
+            Math.Max(15, (double)settings.FontSize * 1.35),
+            availableClientHeight / Math.Max(clientLines.Count, 1));
         for (var i = 0; i < clientLines.Count; i++)
         {
-            DrawText(graphics, clientLines[i], 365, 237 + (i * 13), 345, 13, regular, XStringFormats.CenterLeft);
+            DrawText(graphics, clientLines[i], 365, clientTextTop + (i * clientLineHeight), 345, clientLineHeight,
+                clientFont, XStringFormats.Center, settings.FontFamily);
         }
     }
 
-    private static void DrawLines(XGraphics graphics, CommercialDocument document)
+    private static void DrawLines(XGraphics graphics, CommercialDocument document, DocumentOutputSettings settings)
     {
-        var regular = new XFont("Arial", 8, XFontStyleEx.Regular);
-        var small = new XFont("Arial", 7, XFontStyleEx.Regular);
+        var regular = new XFont(settings.FontFamily, (double)settings.FontSize, XFontStyleEx.Regular);
+        var small = new XFont(settings.FontFamily, Math.Max(7, (double)settings.FontSize - 2), XFontStyleEx.Regular);
         var firstRowY = 351d;
         var tableBottom = 975d;
         var rowCount = document.Lines.Count + (document.BillingFeeHt > 0 ? 1 : 0);
@@ -100,41 +121,42 @@ public static class CommercialDocumentPdfGenerator
             var height = Math.Min(rowHeight, 18);
             DrawWrappedText(graphics, line.ArticleCode, 58, y, 99, rowHeight, font, lineHeight);
             DrawWrappedText(graphics, line.Designation, 162, y, 265, rowHeight, font, lineHeight);
-            DrawText(graphics, line.Quantity.ToString("0.###", FrenchCulture), 432, y, 62, height, font, XStringFormats.CenterRight);
+            DrawText(graphics, line.Quantity.ToString("0.###", FrenchCulture), 432, y, 62, height, font, XStringFormats.CenterRight, settings.FontFamily);
 
             if (showPrices)
             {
-                    DrawText(graphics, FormatMoney(line.UnitPriceHt * document.AmountSign), 500, y, 113, height, font, XStringFormats.CenterRight);
-                    DrawText(graphics, FormatMoney(line.TotalHt * document.AmountSign), 620, y, 112, height, font, XStringFormats.CenterRight);
+                    DrawText(graphics, FormatMoney(line.UnitPriceHt * document.AmountSign), 500, y, 113, height, font, XStringFormats.CenterRight, settings.FontFamily);
+                    DrawText(graphics, FormatMoney(line.TotalHt * document.AmountSign), 620, y, 112, height, font, XStringFormats.CenterRight, settings.FontFamily);
             }
         }
 
         if (document.BillingFeeHt > 0)
         {
                 var y = firstRowY + (document.Lines.Count * rowHeight);
-                DrawText(graphics, "FRAIS", 58, y, 99, Math.Min(rowHeight, 18), font, XStringFormats.CenterLeft);
+                DrawText(graphics, "FRAIS", 58, y, 99, Math.Min(rowHeight, 18), font, XStringFormats.CenterLeft, settings.FontFamily);
                 DrawWrappedText(graphics, "Frais de facturation", 162, y, 265, rowHeight, font, lineHeight);
-                DrawText(graphics, "1", 432, y, 62, Math.Min(rowHeight, 18), font, XStringFormats.CenterRight);
+                DrawText(graphics, "1", 432, y, 62, Math.Min(rowHeight, 18), font, XStringFormats.CenterRight, settings.FontFamily);
                 if (showPrices)
                 {
-                    DrawText(graphics, FormatMoney(document.BillingFeeHt * document.AmountSign), 500, y, 113, Math.Min(rowHeight, 18), font, XStringFormats.CenterRight);
-                    DrawText(graphics, FormatMoney(document.BillingFeeHt * document.AmountSign), 620, y, 112, Math.Min(rowHeight, 18), font, XStringFormats.CenterRight);
+                    DrawText(graphics, FormatMoney(document.BillingFeeHt * document.AmountSign), 500, y, 113, Math.Min(rowHeight, 18), font, XStringFormats.CenterRight, settings.FontFamily);
+                    DrawText(graphics, FormatMoney(document.BillingFeeHt * document.AmountSign), 620, y, 112, Math.Min(rowHeight, 18), font, XStringFormats.CenterRight, settings.FontFamily);
                 }
         }
     }
 
-    private static void DrawTotals(XGraphics graphics, CommercialDocument document)
+    private static void DrawTotals(XGraphics graphics, CommercialDocument document, DocumentOutputSettings settings)
     {
-        var regular = new XFont("Arial", 7, XFontStyleEx.Regular);
+        var regular = new XFont(settings.FontFamily, Math.Max(7, (double)settings.FontSize - 2), XFontStyleEx.Regular);
+        var total = new XFont(settings.FontFamily, Math.Max(9, (double)settings.FontSize), XFontStyleEx.Bold);
         var showPrices = document.Type != CommercialDocumentType.DeliveryNote || document.Client.ShowPrices;
 
         if (showPrices)
         {
-            DrawText(graphics, FormatMoney(document.TotalHt), 58, 1032, 99, 28, regular, XStringFormats.CenterRight);
-            DrawText(graphics, document.VatRateLabel, 161, 1032, 78, 28, regular, XStringFormats.Center);
-            DrawText(graphics, FormatMoney(document.TotalVat), 243, 1032, 97, 28, regular, XStringFormats.CenterRight);
-            DrawText(graphics, document.PaymentTerms, 344, 1032, 289, 28, regular, XStringFormats.Center);
-            DrawText(graphics, FormatMoney(document.TotalTtc), 638, 1032, 94, 28, regular, XStringFormats.CenterRight);
+            DrawText(graphics, FormatMoney(document.TotalHt), 58, 1032, 99, 28, regular, XStringFormats.CenterRight, settings.FontFamily);
+            DrawText(graphics, document.VatRateLabel, 161, 1032, 78, 28, regular, XStringFormats.Center, settings.FontFamily);
+            DrawText(graphics, FormatMoney(document.TotalVat), 243, 1032, 97, 28, regular, XStringFormats.CenterRight, settings.FontFamily);
+            DrawText(graphics, document.PaymentTerms, 344, 1032, 289, 28, regular, XStringFormats.Center, settings.FontFamily);
+            DrawText(graphics, FormatMoney(document.TotalTtc), 638, 1032, 94, 28, total, XStringFormats.CenterRight, settings.FontFamily);
         }
     }
 
@@ -146,13 +168,14 @@ public static class CommercialDocumentPdfGenerator
         double width,
         double height,
         XFont font,
-        XStringFormat format)
+        XStringFormat format,
+        string fontFamily)
     {
         var rect = new XRect(x * TemplateScale, y * TemplateScale, width * TemplateScale, height * TemplateScale);
         var fittedFont = font;
         while (fittedFont.Size > 5 && graphics.MeasureString(text, fittedFont).Width > rect.Width)
         {
-            fittedFont = new XFont("Arial", fittedFont.Size - 0.5, font.Style);
+            fittedFont = new XFont(fontFamily, fittedFont.Size - 0.5, font.Style);
         }
 
         var fittedText = text;

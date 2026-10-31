@@ -38,17 +38,17 @@ public sealed class ClientEditForm : Form
         Controls.Add(layout);
 
         AddField(layout, 0, "Code client *", nameof(Client.Code));
-        AddField(layout, 1, "Raison sociale *", nameof(Client.Name));
-        AddField(layout, 2, "Adresse *", nameof(Client.Address));
-        AddField(layout, 3, "Code postal *", nameof(Client.PostalCode));
-        AddField(layout, 4, "Ville *", nameof(Client.City));
-        AddField(layout, 5, "SIRET *", nameof(Client.Siret));
-        AddField(layout, 6, "E-mail *", nameof(Client.Email));
-        AddField(layout, 7, "Téléphone fixe *", nameof(Client.Phone));
-        AddField(layout, 8, "Téléphone portable *", nameof(Client.MobilePhone));
+        AddField(layout, 1, "Raison sociale", nameof(Client.Name));
+        AddField(layout, 2, "Adresse", nameof(Client.Address));
+        AddField(layout, 3, "Code postal", nameof(Client.PostalCode));
+        AddField(layout, 4, "Ville", nameof(Client.City));
+        AddField(layout, 5, "SIRET", nameof(Client.Siret));
+        AddField(layout, 6, "E-mail", nameof(Client.Email));
+        AddField(layout, 7, "Téléphone fixe", nameof(Client.Phone));
+        AddField(layout, 8, "Téléphone portable", nameof(Client.MobilePhone));
         AddField(layout, 9, "Fax", nameof(Client.Fax));
         AddField(layout, 10, "Contact", nameof(Client.Contact));
-        AddField(layout, 11, "RIB / IBAN *", nameof(Client.Iban));
+        AddField(layout, 11, "RIB / IBAN", nameof(Client.Iban));
 
         _showPrices.Text = "Afficher les prix sur les bons de livraison";
         _showPrices.AutoSize = true;
@@ -123,20 +123,6 @@ public sealed class ClientEditForm : Form
     {
         var code = _fields[nameof(Client.Code)].Text.Trim();
         var name = _fields[nameof(Client.Name)].Text.Trim();
-        var requiredFields = new[]
-        {
-            (nameof(Client.Name), "La raison sociale"),
-            (nameof(Client.Address), "L'adresse"),
-            (nameof(Client.PostalCode), "Le code postal"),
-            (nameof(Client.City), "La ville"),
-            (nameof(Client.Siret), "Le SIRET"),
-            (nameof(Client.Email), "L'e-mail"),
-            (nameof(Client.Phone), "Le téléphone fixe"),
-            (nameof(Client.MobilePhone), "Le téléphone portable"),
-            (nameof(Client.Iban), "Le RIB / IBAN")
-        };
-        var missingField = requiredFields.FirstOrDefault(field =>
-            string.IsNullOrWhiteSpace(_fields[field.Item1].Text));
         if (string.IsNullOrWhiteSpace(code))
         {
             MessageBox.Show(this, "Le code client est obligatoire.",
@@ -144,37 +130,14 @@ public sealed class ClientEditForm : Form
             return;
         }
 
-        if (code.Length > 20 || code.Any(character => !char.IsLetterOrDigit(character)))
+        if (code.Length > 20)
         {
-            MessageBox.Show(this, "Le code client doit contenir au plus 20 lettres ou chiffres.",
+            MessageBox.Show(this, "Le code client doit comporter au maximum 20 caractères.",
                 "Code client invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
-        if (missingField != default)
-        {
-            MessageBox.Show(this, $"{missingField.Item2} est obligatoire.",
-                "Saisie incomplète", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            _fields[missingField.Item1].Focus();
-            return;
-        }
-
         var email = _fields[nameof(Client.Email)].Text.Trim();
-        try
-        {
-            var address = new System.Net.Mail.MailAddress(email);
-            if (!string.Equals(address.Address, email, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new FormatException();
-            }
-        }
-        catch (FormatException)
-        {
-            MessageBox.Show(this, "Saisissez une adresse e-mail valide.",
-                "E-mail invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            _fields[nameof(Client.Email)].Focus();
-            return;
-        }
 
         Client = new Client
         {

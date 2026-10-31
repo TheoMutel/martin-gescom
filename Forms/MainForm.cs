@@ -63,6 +63,7 @@ public sealed class MainForm : Form
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
+            AutoScroll = true,
             Padding = new Padding(10),
             BorderStyle = BorderStyle.FixedSingle
         };
@@ -74,6 +75,7 @@ public sealed class MainForm : Form
         AddModuleButton(menu, "[F4]  DEVIS", () => OpenDocuments(CommercialDocumentType.Quote));
         AddModuleButton(menu, "[F5]  AVOIRS", () => OpenDocuments(CommercialDocumentType.CreditNote));
         AddModuleButton(menu, "[F6]  GESTION TVA", OpenVatRates);
+        AddModuleButton(menu, "[F7]  POLICE / TAILLE PDF", OpenDocumentOutputSettings);
         AddMenuButton(menu, "[ESC] QUITTER", Close);
 
         var welcome = new Label
@@ -91,6 +93,7 @@ public sealed class MainForm : Form
                    F4   : devis
                    F5   : avoirs
                    F6   : gestion des taux de TVA
+                   F7   : police et taille des documents
                    ENTREE: ouvrir le module sélectionné
                    ECHAP : revenir / quitter
                    V    : masquer / afficher l'écran
@@ -107,7 +110,7 @@ public sealed class MainForm : Form
         var status = new Label
         {
             Dock = DockStyle.Fill,
-            Text = "F1 CLIENTS   F12 ARTICLES   F2 FACTURES   F3 BL   F4 DEVIS   F5 AVOIRS   F6 TVA",
+            Text = "F1 CLIENTS   F12 ARTICLES   F2 FACTURES   F3 BL   F4 DEVIS   F5 AVOIRS   F6 TVA   F7 PDF",
             ForeColor = Color.FromArgb(0, 220, 230),
             TextAlign = ContentAlignment.MiddleLeft
         };
@@ -171,6 +174,10 @@ public sealed class MainForm : Form
                 _selectedModule = 6;
                 OpenVatRates();
                 return true;
+            case Keys.F7:
+                _selectedModule = 7;
+                OpenDocumentOutputSettings();
+                return true;
             case Keys.Enter:
                 if (_selectedModule == 0)
                 {
@@ -196,9 +203,13 @@ public sealed class MainForm : Form
                 {
                     OpenDocuments(CommercialDocumentType.CreditNote);
                 }
-                else
+                else if (_selectedModule == 6)
                 {
                     OpenVatRates();
+                }
+                else
+                {
+                    OpenDocumentOutputSettings();
                 }
                 return true;
             case Keys.Up:
@@ -278,8 +289,19 @@ public sealed class MainForm : Form
         form.ShowDialog(this);
     }
 
+    private void OpenDocumentOutputSettings()
+    {
+        using var form = new DocumentOutputSettingsForm(new DocumentOutputSettingsRepository());
+        form.ShowDialog(this);
+    }
+
     private void FocusSelectedModule()
     {
-        _moduleButtons[_selectedModule].Focus();
+        var button = _moduleButtons[_selectedModule];
+        button.Focus();
+        if (button.Parent is ScrollableControl menu)
+        {
+            menu.ScrollControlIntoView(button);
+        }
     }
 }

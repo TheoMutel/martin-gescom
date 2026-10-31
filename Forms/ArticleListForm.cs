@@ -54,6 +54,7 @@ public sealed class ArticleListForm : Form
 
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
         AddAction(actions, "[INS] Nouveau", AddArticle);
+        AddAction(actions, "[CSV] Importer", ImportArticles);
         AddAction(actions, "[ENTREE] Modifier", EditSelected);
         AddAction(actions, "[SUPPR] Supprimer", DeleteSelected);
         AddAction(actions, "[ESC] Fermer", Close);
@@ -128,8 +129,8 @@ public sealed class ArticleListForm : Form
         AddColumn("Désignation", "Designation", 280);
         AddColumn("Code famille", "FamilyCode", 130);
         AddColumn("Code-barres", "Barcode", 150);
-        AddColumn("Prix 0", "Price0", 100);
-        AddColumn("Prix 1", "Price1", 100);
+        AddColumn("Tarif 1", "Price0", 100);
+        AddColumn("Tarif 2", "Price1", 100);
     }
 
     private void AddColumn(string title, string property, int width)
@@ -174,6 +175,41 @@ public sealed class ArticleListForm : Form
         if (form.ShowDialog(this) == DialogResult.OK && form.Article is not null)
         {
             SaveArticle(form.Article);
+        }
+    }
+
+    private void ImportArticles()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Importer le fichier d'articles",
+            Filter = "Fichier CSV (*.csv)|*.csv|Tous les fichiers (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        if (MessageBox.Show(this,
+                "Les articles portant un code déjà présent seront mis à jour. Continuer ?",
+                "Confirmer l'import", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            var count = new ArticleCsvImporter().Import(dialog.FileName);
+            RefreshRows();
+            MessageBox.Show(this,
+                $"{count} articles ont été importés. Les autres données du fichier ont également été conservées.",
+                "Import terminé", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Impossible d'importer les articles.\n{ex.Message}",
+                "Erreur d'import", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 

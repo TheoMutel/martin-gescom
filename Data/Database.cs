@@ -62,6 +62,15 @@ public static class Database
             CREATE INDEX IF NOT EXISTS IX_Articles_Barcode
                 ON Articles(Barcode);
 
+            CREATE TABLE IF NOT EXISTS ArticleSourceData (
+                ArticleCode TEXT PRIMARY KEY COLLATE NOCASE
+                    REFERENCES Articles(Code) ON DELETE CASCADE,
+                SourceFile TEXT NOT NULL,
+                SourceRowNumber INTEGER NOT NULL,
+                DataJson TEXT NOT NULL,
+                ImportedAt TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
             CREATE TABLE IF NOT EXISTS Documents (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
                 DocumentType TEXT NOT NULL CHECK (
@@ -99,11 +108,18 @@ public static class Database
                 AccountingAccount TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS DocumentOutputSettings (
+                Id INTEGER PRIMARY KEY CHECK (Id = 1),
+                FontFamily TEXT NOT NULL,
+                FontSize REAL NOT NULL CHECK (FontSize BETWEEN 7 AND 16)
+            );
+
             CREATE TABLE IF NOT EXISTS DocumentLines (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
                 DocumentId INTEGER NOT NULL REFERENCES Documents(Id) ON DELETE CASCADE,
                 Position INTEGER NOT NULL,
                 ArticleCode TEXT NOT NULL DEFAULT '',
+                FamilyCode TEXT NOT NULL DEFAULT '',
                 Designation TEXT NOT NULL,
                 Quantity REAL NOT NULL CHECK (Quantity > 0),
                 UnitPriceHt REAL NOT NULL CHECK (UnitPriceHt >= 0),
@@ -120,6 +136,15 @@ public static class Database
             );
             """;
         command.ExecuteNonQuery();
+
+        using (var seedOutputSettings = connection.CreateCommand())
+        {
+            seedOutputSettings.CommandText = """
+                INSERT OR IGNORE INTO DocumentOutputSettings (Id, FontFamily, FontSize)
+                VALUES (1, 'Arial', 10);
+                """;
+            seedOutputSettings.ExecuteNonQuery();
+        }
 
         using (var seedVatRates = connection.CreateCommand())
         {
@@ -152,6 +177,7 @@ public static class Database
         }
 
         MigrateDocumentTypes(connection);
+        EnsureColumn(connection, "DocumentLines", "FamilyCode", "TEXT NOT NULL DEFAULT ''");
         using var indexes = connection.CreateCommand();
         indexes.CommandText = """
             CREATE INDEX IF NOT EXISTS IX_Articles_FamilyCode
@@ -160,6 +186,8 @@ public static class Database
                 ON Documents(ClientCode, DocumentDate);
             CREATE INDEX IF NOT EXISTS IX_DocumentLines_Document
                 ON DocumentLines(DocumentId, Position);
+            CREATE INDEX IF NOT EXISTS IX_DocumentLines_FamilyCode
+                ON DocumentLines(FamilyCode COLLATE NOCASE);
             DROP INDEX IF EXISTS UX_DraftInvoice_Client;
             CREATE INDEX IF NOT EXISTS IX_DraftInvoices_Client
                 ON Documents(ClientCode COLLATE NOCASE)
@@ -331,14 +359,17 @@ public static class Database
                     DocumentId INTEGER NOT NULL REFERENCES Documents_New(Id) ON DELETE CASCADE,
                     Position INTEGER NOT NULL,
                     ArticleCode TEXT NOT NULL DEFAULT '',
+                    FamilyCode TEXT NOT NULL DEFAULT '',
                     Designation TEXT NOT NULL,
                     Quantity REAL NOT NULL CHECK (Quantity > 0),
                     UnitPriceHt REAL NOT NULL CHECK (UnitPriceHt >= 0),
                     VatRate REAL NOT NULL CHECK (VatRate >= 0)
                 );
                 INSERT INTO DocumentLines_New
-                    (Id, DocumentId, Position, ArticleCode, Designation, Quantity, UnitPriceHt, VatRate)
-                SELECT Id, DocumentId, Position, ArticleCode, Designation, Quantity, UnitPriceHt, VatRate
+                    (Id, DocumentId, Position, ArticleCode, FamilyCode, Designation, Quantity, UnitPriceHt, VatRate)
+                SELECT Id, DocumentId, Position, ArticleCode,
+                       '',
+                       Designation, Quantity, UnitPriceHt, VatRate
                 FROM DocumentLines;
 
                 CREATE TABLE InvoiceDeliveryLinks_New (

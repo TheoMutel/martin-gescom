@@ -99,11 +99,7 @@ public sealed class DocumentListForm : Form
         actions.Controls.Add(creationActions, 0, 0);
         var finalizationActions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
         AddAction(finalizationActions, "[F6] Valider brouillon", ValidateSelected);
-        if (documentType == CommercialDocumentType.Invoice)
-        {
-            AddAction(finalizationActions, "[F8] Paramètres facture", EditDraftInvoiceSettings);
-            AddAction(finalizationActions, "[F9] Prochain n° facture", EditNextInvoiceNumber);
-        }
+        AddAction(finalizationActions, "[N°] Modifier suffixe brouillon", EditSelectedDraftNumber);
         AddAction(finalizationActions, "[PDF] Exporter", ExportSelected);
         AddAction(finalizationActions, "[ESC] Fermer", Close);
         actions.Controls.Add(finalizationActions, 0, 1);
@@ -113,7 +109,15 @@ public sealed class DocumentListForm : Form
         {
             if (e.RowIndex >= 0)
             {
-                EditSelectedDraft();
+                if (e.ColumnIndex >= 0
+                    && _grid.Columns[e.ColumnIndex].DataPropertyName == nameof(CommercialDocumentSummary.Number))
+                {
+                    EditSelectedDraftNumber();
+                }
+                else
+                {
+                    EditSelectedDraft();
+                }
             }
         };
         RefreshRows();
@@ -157,16 +161,6 @@ public sealed class DocumentListForm : Form
             ValidateSelected();
             return true;
         }
-        if (keyData == Keys.F8 && _documentType == CommercialDocumentType.Invoice)
-        {
-            EditDraftInvoiceSettings();
-            return true;
-        }
-        if (keyData == Keys.F9 && _documentType == CommercialDocumentType.Invoice)
-        {
-            EditNextInvoiceNumber();
-            return true;
-        }
         if (keyData == Keys.Enter && _search.Focused)
         {
             RefreshRows();
@@ -202,7 +196,7 @@ public sealed class DocumentListForm : Form
         AddColumn("Type", nameof(CommercialDocumentSummary.TypeLabel), 190);
         AddColumn("Numéro", nameof(CommercialDocumentSummary.Number), 190);
         AddColumn("Date", nameof(CommercialDocumentSummary.Date), 100, "d");
-        AddColumn("Client", nameof(CommercialDocumentSummary.ClientName), 260);
+        AddColumn("Client", nameof(CommercialDocumentSummary.ClientDisplay), 260);
         AddColumn("Total HT", nameof(CommercialDocumentSummary.TotalHt), 115, "N2");
         AddColumn("Total TTC", nameof(CommercialDocumentSummary.TotalTtc), 115, "N2");
         AddColumn("État", nameof(CommercialDocumentSummary.StatusLabel), 125);
@@ -250,14 +244,21 @@ public sealed class DocumentListForm : Form
         using var form = new DeliveryNoteEditForm(
             _clientRepository,
             _articleRepository,
-            CommercialDocumentType.DeliveryNote);
-        if (form.ShowDialog(this) != DialogResult.OK || form.Document is null)
+            CommercialDocumentType.DeliveryNote,
+            printDocument: document => CommercialDocumentPrintService.Print(document, this));
+        var result = form.ShowDialog(this);
+        if (form.Document is null
+            || (result != DialogResult.OK && !form.WasClosedAsDraft))
         {
             return;
         }
 
         try
         {
+            if (!CompleteMissingDocumentArticles(form.Document))
+            {
+                return;
+            }
             _documentRepository.SaveDeliveryNote(form.Document);
             RefreshRows();
         }
@@ -269,14 +270,22 @@ public sealed class DocumentListForm : Form
 
     private void CreateDraftDocument(CommercialDocumentType type)
     {
-        using var form = new DeliveryNoteEditForm(_clientRepository, _articleRepository, type);
-        if (form.ShowDialog(this) != DialogResult.OK || form.Document is null)
+        using var form = new DeliveryNoteEditForm(
+            _clientRepository, _articleRepository, type, printDocument: document =>
+                CommercialDocumentPrintService.Print(document, this));
+        var result = form.ShowDialog(this);
+        if (form.Document is null
+            || (result != DialogResult.OK && !form.WasClosedAsDraft))
         {
             return;
         }
 
         try
         {
+            if (!CompleteMissingDocumentArticles(form.Document))
+            {
+                return;
+            }
             _documentRepository.SaveDraftDocument(form.Document);
             RefreshRows();
         }
@@ -307,12 +316,20 @@ public sealed class DocumentListForm : Form
                 _clientRepository,
                 _articleRepository,
                 document.Type,
-                document);
-            if (form.ShowDialog(this) != DialogResult.OK || form.Document is null)
+                document,
+                printDocument: draft => CommercialDocumentPrintService.Print(draft, this));
+            var result = form.ShowDialog(this);
+            if (form.Document is null
+                || (result != DialogResult.OK
+                    && !form.WasClosedAsDraft))
             {
                 return;
             }
 
+            if (!CompleteMissingDocumentArticles(form.Document))
+            {
+                return;
+            }
             _documentRepository.UpdateDraftDocument(form.Document);
             RefreshRows();
         }
@@ -320,6 +337,55 @@ public sealed class DocumentListForm : Form
         {
             ShowError($"Impossible de modifier le brouillon.\n{ex.Message}", "Erreur de modification");
         }
+    }
+
+    private bool CompleteMissingDocumentArticles(CommercialDocument document)
+    {
+        var catalogCodes = _articleRepository.Search(string.Empty)
+            .Select(article => article.Code)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var missingArticles = document.Lines
+            .Where(line => !string.IsNullOrWhiteSpace(line.ArticleCode))
+            .GroupBy(line => line.ArticleCode, StringComparer.OrdinalIgnoreCase)
+            .Where(group => !catalogCodes.Contains(group.Key))
+            .ToList();
+
+        foreach (var group in missingArticles)
+        {
+            var line = group.First();
+            var initialArticle = new Article
+            {
+                Code = line.ArticleCode,
+                FamilyCode = line.FamilyCode,
+                Designation = line.Designation,
+                Price0 = line.UnitPriceHt
+            };
+            using var form = new ArticleEditForm(initialArticle, allowSkip: true);
+            if (form.ShowDialog(this) != DialogResult.OK || form.Article is not Article article)
+            {
+                continue;
+            }
+
+            try
+            {
+                _articleRepository.Save(article);
+            }
+            catch (Exception ex)
+            {
+                ShowError($"Impossible d'enregistrer l'article {article.Code} au catalogue.\n{ex.Message}",
+                    "Erreur d'enregistrement de l'article");
+                return false;
+            }
+
+            catalogCodes.Add(article.Code);
+            foreach (var documentLine in group)
+            {
+                documentLine.FamilyCode = article.FamilyCode;
+                documentLine.Designation = article.Designation;
+            }
+        }
+
+        return true;
     }
 
     private void AddSelectedDeliveryNotes()
@@ -350,56 +416,140 @@ public sealed class DocumentListForm : Form
         }
     }
 
-    private void EditDraftInvoiceSettings()
+    private void EditSelectedDraftNumber()
     {
-        if (_grid.CurrentRow?.DataBoundItem is not CommercialDocumentSummary selected
-            || selected.Type != CommercialDocumentType.Invoice
-            || selected.IsValidated)
+        if (_grid.CurrentRow?.DataBoundItem is not CommercialDocumentSummary selected)
         {
-            MessageBox.Show(this, "Sélectionnez une facture brouillon pour modifier ses frais et conditions.",
-                "Aucune facture brouillon sélectionnée", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "Sélectionnez un document brouillon.",
+                "Aucun document sélectionné", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (selected.IsValidated)
+        {
+            MessageBox.Show(this, "Le numéro d'un document validé ne peut pas être modifié.",
+                "Document verrouillé", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
-        try
+        var separatorIndex = selected.Number.LastIndexOf('-');
+        if (separatorIndex < 0 || separatorIndex == selected.Number.Length - 1)
         {
-            var invoice = _documentRepository.GetById(selected.Id);
-            using var form = new InvoiceDraftSettingsForm(invoice);
-            if (form.ShowDialog(this) != DialogResult.OK)
+            ShowError("Le numéro de brouillon n'a pas le format attendu.", "Numéro de brouillon invalide");
+            return;
+        }
+
+        var prefix = selected.Number[..(separatorIndex + 1)];
+        var suffix = selected.Number[(separatorIndex + 1)..];
+        using var form = new Form
+        {
+            Text = "Modifier le numéro du brouillon",
+            StartPosition = FormStartPosition.CenterParent,
+            Size = new Size(620, 220),
+            MinimumSize = new Size(560, 190),
+            BackColor = BackColor,
+            ForeColor = ForeColor,
+            Font = Font
+        };
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 2,
+            Padding = new Padding(18)
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 185));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        form.Controls.Add(layout);
+
+        layout.Controls.Add(new Label
+        {
+            Text = "Partie fixe",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        }, 0, 0);
+        layout.Controls.Add(new Label
+        {
+            Text = prefix,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        }, 1, 0);
+        layout.Controls.Add(new Label
+        {
+            Text = "Numéro après le tiret",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        }, 0, 1);
+        var suffixInput = new TextBox
+        {
+            Text = suffix,
+            MaxLength = 20,
+            Width = 180,
+            BackColor = Color.FromArgb(13, 24, 18),
+            ForeColor = ForeColor,
+            BorderStyle = BorderStyle.FixedSingle,
+            Anchor = AnchorStyles.Left
+        };
+        layout.Controls.Add(suffixInput, 1, 1);
+
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 48,
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(10, 4, 10, 4)
+        };
+        var save = new Button
+        {
+            Text = "[ENTREE] Enregistrer",
+            AutoSize = true,
+            Height = 34,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = BackColor,
+            ForeColor = ForeColor
+        };
+        save.FlatAppearance.BorderColor = ForeColor;
+        save.Click += (_, _) =>
+        {
+            var newSuffix = suffixInput.Text.Trim();
+            if (newSuffix.Length == 0 || !newSuffix.All(char.IsAsciiDigit))
             {
+                MessageBox.Show(form, "Saisissez uniquement des chiffres après le tiret.",
+                    "Numéro invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                suffixInput.Focus();
                 return;
             }
 
-            _documentRepository.UpdateDraftInvoiceSettings(
-                invoice.Id,
-                form.InvoiceDate,
-                form.PaymentTerms,
-                form.BillingFeeHt,
-                form.FeeVatRate);
-            RefreshRows();
-        }
-        catch (Exception ex)
-        {
-            ShowError($"Impossible de modifier les paramètres de la facture.\n{ex.Message}", "Erreur de modification");
-        }
-    }
-
-    private void EditNextInvoiceNumber()
-    {
-        var year = DateTime.Today.Year;
-        try
-        {
-            var next = _documentRepository.GetNextInvoiceNumber(year);
-            using var form = new InvoiceNumberSettingsForm(year, next);
-            if (form.ShowDialog(this) == DialogResult.OK)
+            try
             {
-                _documentRepository.SetNextInvoiceNumber(year, form.NextNumber);
+                    _documentRepository.UpdateDraftDocumentNumber(selected.Id, newSuffix);
+                form.DialogResult = DialogResult.OK;
+                form.Close();
+                RefreshRows();
             }
-        }
-        catch (Exception ex)
+            catch (Exception ex)
+            {
+                    ShowError($"Impossible de modifier le numéro du brouillon.\n{ex.Message}", "Erreur de numérotation");
+            }
+        };
+        var cancel = new Button
         {
-            ShowError($"Impossible d'enregistrer le prochain numéro de facture.\n{ex.Message}", "Erreur de numérotation");
-        }
+            Text = "[ESC] Annuler",
+            AutoSize = true,
+            Height = 34,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = BackColor,
+            ForeColor = ForeColor
+        };
+        cancel.FlatAppearance.BorderColor = ForeColor;
+        cancel.Click += (_, _) => { form.DialogResult = DialogResult.Cancel; form.Close(); };
+        actions.Controls.Add(save);
+        actions.Controls.Add(cancel);
+        form.Controls.Add(actions);
+        form.AcceptButton = save;
+        form.CancelButton = cancel;
+        form.ShowDialog(this);
     }
 
     private void ValidateSelected()
@@ -438,12 +588,39 @@ public sealed class DocumentListForm : Form
         {
             _documentRepository.ValidateDocument(selected.Id);
             RefreshRows();
-            ExportPdf(selected.Id);
         }
         catch (Exception ex)
         {
             ShowError($"Impossible de valider le document.\n{ex.Message}", "Erreur de validation");
+            return;
         }
+
+        if (selected.Type == CommercialDocumentType.Invoice)
+        {
+            if (MessageBox.Show(
+                    this,
+                    "La facture est validée. Voulez-vous l'imprimer maintenant ?",
+                    "Imprimer la facture",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question) != DialogResult.Yes)
+            {
+                return;
+            }
+
+            try
+            {
+                var invoice = _documentRepository.GetById(selected.Id);
+                CommercialDocumentPrintService.Print(invoice, this);
+            }
+            catch (Exception ex)
+            {
+                ShowError($"La facture est validée, mais son impression a échoué.\n{ex.Message}",
+                    "Erreur d'impression");
+            }
+            return;
+        }
+
+        ExportPdf(selected.Id);
     }
 
     private List<CommercialDocumentSummary> GetSelectedDocuments()

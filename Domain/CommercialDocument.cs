@@ -11,6 +11,7 @@ public enum CommercialDocumentType
 public sealed class CommercialDocumentLine
 {
     public string ArticleCode { get; set; } = string.Empty;
+    public string FamilyCode { get; set; } = string.Empty;
     public string Designation { get; set; } = string.Empty;
     public decimal Quantity { get; set; } = 1;
     public decimal UnitPriceHt { get; set; }
@@ -64,7 +65,8 @@ public sealed class CommercialDocumentSummary
     public CommercialDocumentType Type { get; init; }
     public string TypeLabel => Type switch
     {
-        CommercialDocumentType.Invoice => IsValidated ? "Facture" : "Facture brouillon",
+        CommercialDocumentType.Invoice => IsValidated ? "Facture" : IsInvoiceFromDeliveryNotes
+            ? "Facture issue des BL" : "Facture brouillon",
         CommercialDocumentType.CreditNote => "Avoir",
         CommercialDocumentType.Quote => "Devis",
         _ => "Bon de livraison"
@@ -73,15 +75,17 @@ public sealed class CommercialDocumentSummary
     public DateTime Date { get; init; }
     public string ClientCode { get; init; } = string.Empty;
     public string ClientName { get; init; } = string.Empty;
+    public string ClientDisplay => $"{ClientCode} - {ClientName}";
     public decimal TotalHt { get; init; }
     public decimal TotalVat { get; init; }
     public decimal TotalTtc => TotalHt + TotalVat;
     public bool IsValidated { get; init; }
     public bool IsInvoiced { get; init; }
     public bool HasDraftInvoice { get; init; }
+    public bool IsInvoiceFromDeliveryNotes { get; init; }
     public string StatusLabel => Type == CommercialDocumentType.Invoice
         ? IsValidated ? "Validée" : "Brouillon"
         : Type == CommercialDocumentType.DeliveryNote
-            ? !IsValidated ? "Brouillon" : IsInvoiced ? "Facturé" : HasDraftInvoice ? "Dans brouillon" : "À facturer"
+            ? !IsValidated ? "Brouillon" : IsInvoiced ? "Validé" : HasDraftInvoice ? "Validé" : "Validé"
             : IsValidated ? "Validé" : "Brouillon";
 }
