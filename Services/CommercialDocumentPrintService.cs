@@ -1,149 +1,146 @@
 using System.Drawing.Printing;
-using System.Globalization;
 using GestionMsDos.Data;
 using GestionMsDos.Domain;
+using PDFtoImage;
+using SkiaSharp;
 
 namespace GestionMsDos.Services;
 
 public static class CommercialDocumentPrintService
 {
-    private static readonly CultureInfo FrenchCulture = CultureInfo.GetCultureInfo("fr-FR");
+    private const int PrintDpi = 300;
 
     public static void Print(CommercialDocument document, IWin32Window owner)
     {
-        var outputSettings = new DocumentOutputSettingsRepository().Get();
-        using var printDocument = new PrintDocument();
-        printDocument.DocumentName = $"{document.Type} {document.Number}";
-        printDocument.DefaultPageSettings.Margins = new Margins(50, 50, 45, 50);
-        var rowIndex = 0;
-        using var regular = new Font(outputSettings.FontFamily, (float)outputSettings.FontSize);
-        using var bold = new Font(outputSettings.FontFamily, (float)outputSettings.FontSize, FontStyle.Bold);
-        using var small = new Font(outputSettings.FontFamily, Math.Max(7, (float)outputSettings.FontSize - 1));
+        var compactDelivery = document.Type == CommercialDocumentType.DeliveryNote
+            ? ChooseDeliveryFormat(owner) : false;
+        if (compactDelivery is null)
+            return;
+        var tempDirectory = Path.Combine(Path.GetTempPath(), "GestionMsDos");
+        var tempFile = Path.Combine(tempDirectory, $"{Guid.NewGuid():N}.pdf");
+        try
+        {
+            Directory.CreateDirectory(tempDirectory);
+            if (compactDelivery.Value)
+                CommercialDocumentPdfGenerator.SaveDeliveryCopies(document, tempFile, new DocumentOutputSettingsRepository().Get());
+            else
+                CommercialDocumentPdfGenerator.Save(document, tempFile);
+            using var preview = new CommercialDocumentPreviewForm(tempFile, document);
+            preview.ShowDialog(owner);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(owner,
+                $"Impossible de préparer le document.\n{exception.Message}",
+                "Erreur de document",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+            {
+                try
+                {
+                    File.Delete(tempFile);
+                }
+                catch (IOException exception)
+                {
+                    MessageBox.Show(owner, $"Impossible de supprimer le fichier PDF temporaire :\n{exception.Message}",
+                        "Nettoyage du document", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                catch (UnauthorizedAccessException exception)
+                {
+                    MessageBox.Show(owner, $"Impossible de supprimer le fichier PDF temporaire :\n{exception.Message}",
+                        "Nettoyage du document", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
+    }
 
+    private static bool? ChooseDeliveryFormat(IWin32Window owner)
+    {
+        var choice = MessageBox.Show(owner,
+            "Imprimer deux exemplaires du bon de livraison sur chaque feuille A4 ?\n\nOui : deux exemplaires par page.\nNon : format A4 habituel.",
+            "Format du bon de livraison", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        return choice switch
+        {
+            DialogResult.Yes => true,
+            DialogResult.No => false,
+            _ => null
+        };
+    }
+
+    internal static void PrintPdf(string filePath, CommercialDocument document, IWin32Window owner)
+    {
+        using var pdfStream = File.OpenRead(filePath);
+        var pageSizes = Conversion.GetPageSizes(pdfStream, leaveOpen: true);
+        if (pageSizes.Count == 0)
+        {
+            throw new InvalidOperationException("Le document PDF ne contient aucune page.");
+        }
+
+        using var printDocument = new PrintDocument
+        {
+            DocumentName = document.IsCashSale ? "Vente comptant" : $"{document.Type} {document.Number}"
+        };
+        printDocument.DefaultPageSettings.Margins = new Margins(20, 20, 20, 20);
+        printDocument.DefaultPageSettings.Landscape = pageSizes[0].Width > pageSizes[0].Height;
+        var a4 = printDocument.PrinterSettings.IsValid
+            ? printDocument.PrinterSettings.PaperSizes.Cast<PaperSize>()
+                .FirstOrDefault(size => size.Kind == PaperKind.A4)
+            : null;
+        if (a4 is not null)
+        {
+            printDocument.DefaultPageSettings.PaperSize = a4;
+        }
+        printDocument.PrinterSettings.MinimumPage = 1;
+        printDocument.PrinterSettings.MaximumPage = pageSizes.Count;
+        printDocument.PrinterSettings.FromPage = 1;
+        printDocument.PrinterSettings.ToPage = pageSizes.Count;
+
+        var pageIndex = 0;
+        var lastPage = pageSizes.Count - 1;
+        printDocument.BeginPrint += (_, _) =>
+        {
+            var settings = printDocument.PrinterSettings;
+            pageIndex = settings.PrintRange == PrintRange.SomePages ? settings.FromPage - 1 : 0;
+            lastPage = settings.PrintRange == PrintRange.SomePages ? settings.ToPage - 1 : pageSizes.Count - 1;
+        };
         printDocument.PrintPage += (_, e) =>
         {
-            var graphics = e.Graphics ?? throw new InvalidOperationException("Le contexte d'impression n'est pas disponible.");
-            var bounds = e.MarginBounds;
-            var x = bounds.Left;
-            var y = (float)bounds.Top;
-            var width = bounds.Width;
-            var title = GetTitle(document);
-            graphics.DrawString(title, bold, Brushes.Black, x, y);
-            y += bold.GetHeight(graphics) + 10;
-            if (document.Type == CommercialDocumentType.Invoice)
-            {
-                graphics.DrawString($"Date : {document.Date.ToString("d", FrenchCulture)}",
-                    regular, Brushes.Black, x, y);
-            }
-            else
-            {
-                graphics.DrawString($"N° {document.Number}    Date : {document.Date.ToString("d", FrenchCulture)}",
-                    regular, Brushes.Black, x, y);
-            }
-            y += regular.GetHeight(graphics) + 6;
-            graphics.DrawString($"Client : {document.Client.Code} - {document.Client.Name}",
-                regular, Brushes.Black, x, y);
-            y += regular.GetHeight(graphics) + 4;
-            if (!string.IsNullOrWhiteSpace(document.Client.Address))
-            {
-                graphics.DrawString(document.Client.Address, regular, Brushes.Black, x, y);
-                y += regular.GetHeight(graphics) + 3;
-            }
-            var postalCity = $"{document.Client.PostalCode} {document.Client.City}".Trim();
-            if (!string.IsNullOrWhiteSpace(postalCity))
-            {
-                graphics.DrawString(postalCity, regular, Brushes.Black, x, y);
-                y += regular.GetHeight(graphics) + 3;
-            }
-            if (document.DeliveryNoteNumbers.Count > 0)
-            {
-                graphics.DrawString($"Bons de livraison : {string.Join(", ", document.DeliveryNoteNumbers)}",
-                    small, Brushes.Black, x, y);
-                y += small.GetHeight(graphics) + 5;
-            }
+            var graphics = e.Graphics
+                ?? throw new InvalidOperationException("Le contexte d'impression n'est pas disponible.");
+            pdfStream.Position = 0;
+            using var renderedPage = Conversion.ToImages(
+                    pdfStream,
+                    [pageIndex],
+                    leaveOpen: true,
+                    options: new RenderOptions(Dpi: PrintDpi))
+                .Single();
+            using var png = renderedPage.Encode(SKEncodedImageFormat.Png, 100)
+                ?? throw new InvalidOperationException("Impossible de convertir une page PDF en image.");
+            using var imageStream = new MemoryStream(png.ToArray());
+            using var image = Image.FromStream(imageStream);
 
-            y += 8;
-            var showPrices = document.Type != CommercialDocumentType.DeliveryNote || document.Client.ShowPrices;
-            var codeWidth = width * 0.18f;
-            var quantityWidth = width * 0.11f;
-            var priceWidth = showPrices ? width * 0.16f : 0;
-            var totalWidth = showPrices ? width * 0.17f : 0;
-            var descriptionWidth = width - codeWidth - quantityWidth - priceWidth - totalWidth;
-            using var headerBrush = new SolidBrush(Color.FromArgb(230, 238, 232));
-            var headerHeight = Math.Max(regular.GetHeight(graphics) + 8, 24);
-            graphics.FillRectangle(headerBrush, x, y, width, headerHeight);
-            graphics.DrawRectangle(Pens.Black, x, y, width, headerHeight);
-            graphics.DrawString("Code", bold, Brushes.Black, x + 3, y + 3);
-            graphics.DrawString("Désignation", bold, Brushes.Black, x + codeWidth + 3, y + 3);
-            graphics.DrawString("Qté", bold, Brushes.Black, x + codeWidth + descriptionWidth + 3, y + 3);
-            if (showPrices)
+            var bounds = RectangleF.Intersect(e.MarginBounds, e.PageSettings.PrintableArea);
+            if (bounds.Width <= 0 || bounds.Height <= 0)
             {
-                graphics.DrawString("Prix HT", bold, Brushes.Black, x + codeWidth + descriptionWidth + quantityWidth + 3, y + 3);
-                graphics.DrawString("Total HT", bold, Brushes.Black,
-                    x + codeWidth + descriptionWidth + quantityWidth + priceWidth + 3, y + 3);
+                throw new InvalidOperationException("La zone imprimable est vide. Vérifiez le format du papier et les marges.");
             }
-            y += headerHeight;
+            var destination = FitPage(bounds, image.Width, image.Height);
+            destination.Offset(-e.PageSettings.HardMarginX, -e.PageSettings.HardMarginY);
+            graphics.DrawImage(image, destination);
 
-            var rowHeight = Math.Max(regular.GetHeight(graphics) + 8, 25);
-            var rows = document.Lines.Count + (document.BillingFeeHt > 0 ? 1 : 0);
-            while (rowIndex < rows && y + rowHeight < bounds.Bottom - rowHeight * 3)
-            {
-                var isFee = rowIndex == document.Lines.Count;
-                var line = isFee ? null : document.Lines[rowIndex];
-                var code = isFee ? "FRAIS" : line!.ArticleCode;
-                var designation = isFee ? "Frais de facturation" : line!.Designation;
-                var quantity = isFee ? "1" : line!.Quantity.ToString("0.###", FrenchCulture);
-                var unitPrice = isFee ? document.BillingFeeHt : line!.UnitPriceHt;
-                var totalHt = isFee ? document.BillingFeeHt : line!.TotalHt;
-                graphics.DrawRectangle(Pens.LightGray, x, y, width, rowHeight);
-                graphics.DrawString(code, regular, Brushes.Black,
-                    new RectangleF(x + 3, y + 3, codeWidth - 6, rowHeight - 4), StringFormat.GenericDefault);
-                graphics.DrawString(designation, regular, Brushes.Black,
-                    new RectangleF(x + codeWidth + 3, y + 3, descriptionWidth - 6, rowHeight - 4), StringFormat.GenericDefault);
-                using var rightAligned = new StringFormat { Alignment = StringAlignment.Far };
-                graphics.DrawString(quantity, regular, Brushes.Black,
-                    new RectangleF(x + codeWidth + descriptionWidth + 3, y + 3, quantityWidth - 6, rowHeight - 4),
-                    rightAligned);
-                if (showPrices)
-                {
-                    graphics.DrawString(FormatMoney(unitPrice * document.AmountSign), regular, Brushes.Black,
-                        new RectangleF(x + codeWidth + descriptionWidth + quantityWidth + 3, y + 3, priceWidth - 6, rowHeight - 4),
-                        rightAligned);
-                    graphics.DrawString(FormatMoney(totalHt * document.AmountSign), regular, Brushes.Black,
-                        new RectangleF(x + codeWidth + descriptionWidth + quantityWidth + priceWidth + 3, y + 3, totalWidth - 6, rowHeight - 4),
-                        rightAligned);
-                }
-                y += rowHeight;
-                rowIndex++;
-            }
-
-            if (rowIndex < rows)
-            {
-                e.HasMorePages = true;
-                return;
-            }
-
-            if (showPrices)
-            {
-                var totalY = Math.Min(y + 14, bounds.Bottom - bold.GetHeight(graphics) * 3);
-                graphics.DrawString($"Total HT : {FormatMoney(document.TotalHt)}", regular, Brushes.Black, x, totalY);
-                graphics.DrawString($"TVA : {FormatMoney(document.TotalVat)}", regular, Brushes.Black, x, totalY + regular.GetHeight(graphics) + 4);
-                graphics.DrawString($"TOTAL TTC : {FormatMoney(document.TotalTtc)}", bold, Brushes.Black,
-                    x, totalY + (regular.GetHeight(graphics) + 4) * 2);
-            }
-            if (!string.IsNullOrWhiteSpace(document.PaymentTerms))
-            {
-                graphics.DrawString($"Conditions : {document.PaymentTerms}", small, Brushes.Black,
-                    x, bounds.Bottom - small.GetHeight(graphics));
-            }
-            e.HasMorePages = false;
+            pageIndex++;
+            e.HasMorePages = pageIndex <= lastPage;
         };
 
         using var dialog = new PrintDialog
         {
             Document = printDocument,
             UseEXDialog = true,
-            AllowSomePages = true
+            AllowSomePages = pageSizes.Count > 1
         };
         if (dialog.ShowDialog(owner) == DialogResult.OK)
         {
@@ -151,21 +148,15 @@ public static class CommercialDocumentPrintService
         }
     }
 
-    private static string GetTitle(CommercialDocument document)
+    internal static RectangleF FitPage(RectangleF bounds, float width, float height)
     {
-        if (document.Type == CommercialDocumentType.Invoice)
-        {
-            return CommercialDocumentTitleFormatter.GetInvoiceTitle(document);
-        }
-
-        var title = document.Type switch
-        {
-            CommercialDocumentType.CreditNote => "AVOIR",
-            CommercialDocumentType.Quote => "DEVIS",
-            _ => "BON DE LIVRAISON"
-        };
-        return document.IsValidated ? title : $"{title} - BROUILLON";
+        var scale = Math.Min(bounds.Width / width, bounds.Height / height);
+        var fittedWidth = width * scale;
+        var fittedHeight = height * scale;
+        return new RectangleF(
+            bounds.Left + (bounds.Width - fittedWidth) / 2,
+            bounds.Top + (bounds.Height - fittedHeight) / 2,
+            fittedWidth,
+            fittedHeight);
     }
-
-    private static string FormatMoney(decimal amount) => $"{amount.ToString("N2", FrenchCulture)} €";
 }

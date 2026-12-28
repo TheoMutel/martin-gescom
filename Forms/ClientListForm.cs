@@ -3,11 +3,12 @@ using GestionMsDos.Domain;
 
 namespace GestionMsDos.Forms;
 
-public sealed class ClientListForm : Form
+public sealed class ClientListForm : FullscreenForm
 {
     private readonly ClientRepository _repository;
     private readonly DataGridView _grid = new();
-    private readonly TextBox _search = new();
+    private readonly TextBox _codeSearch = new();
+    private readonly TextBox _nameSearch = new();
 
     public ClientListForm(ClientRepository repository)
     {
@@ -34,22 +35,24 @@ public sealed class ClientListForm : Form
         Controls.Add(layout);
 
         var searchRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-        searchRow.Controls.Add(new Label
-        {
-            Text = "RECHERCHE  ",
-            AutoSize = true,
-            Padding = new Padding(0, 9, 0, 0)
-        });
-        _search.Width = 440;
-        _search.Margin = new Padding(0, 3, 0, 0);
-        _search.BackColor = Color.FromArgb(13, 24, 18);
-        _search.ForeColor = ForeColor;
-        _search.BorderStyle = BorderStyle.FixedSingle;
-        _search.TextChanged += (_, _) => RefreshRows();
-        searchRow.Controls.Add(_search);
+        AddSearchField(searchRow, "CODE", _codeSearch, 220);
+        AddSearchField(searchRow, "LIBELLÉ", _nameSearch, 300);
+        _codeSearch.TextChanged += (_, _) => RefreshRows();
+        _nameSearch.TextChanged += (_, _) => RefreshRows();
         layout.Controls.Add(searchRow, 0, 0);
 
         ConfigureGrid();
+        _grid.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Delete)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            DeleteSelected();
+        };
         layout.Controls.Add(_grid, 0, 1);
 
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
@@ -68,7 +71,9 @@ public sealed class ClientListForm : Form
         };
         KeyDown += HandleKeys;
         RefreshRows();
-        _search.Focus();
+        ApplicationDisplay.Apply(this, _codeSearch, _nameSearch, _grid);
+        layout.RowStyles[0].Height = Math.Max(layout.RowStyles[0].Height, _codeSearch.Height + 12);
+        _codeSearch.Focus();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -79,7 +84,7 @@ public sealed class ClientListForm : Form
             return true;
         }
 
-        if (keyData == Keys.Enter && !_search.Focused)
+        if (keyData == Keys.Enter && !_codeSearch.Focused && !_nameSearch.Focused)
         {
             EditSelected();
             return true;
@@ -91,7 +96,7 @@ public sealed class ClientListForm : Form
             return true;
         }
 
-        if (keyData == Keys.Delete && !_search.Focused)
+        if (keyData == Keys.Delete && !_codeSearch.Focused && !_nameSearch.Focused)
         {
             DeleteSelected();
             return true;
@@ -102,7 +107,7 @@ public sealed class ClientListForm : Form
 
     private void HandleKeys(object? sender, KeyEventArgs e)
     {
-        if (e.KeyCode == Keys.Enter && _search.Focused)
+        if (e.KeyCode == Keys.Enter && (_codeSearch.Focused || _nameSearch.Focused))
         {
             _grid.Focus();
         }
@@ -165,7 +170,18 @@ public sealed class ClientListForm : Form
 
     private void RefreshRows()
     {
-        _grid.DataSource = _repository.Search(_search.Text);
+        _grid.DataSource = _repository.SearchByCodeAndName(_codeSearch.Text, _nameSearch.Text);
+    }
+
+    private void AddSearchField(Control parent, string label, TextBox field, int width)
+    {
+        parent.Controls.Add(new Label { Text = label, AutoSize = true, Padding = new Padding(0, 9, 5, 0) });
+        field.Width = width;
+        field.Margin = new Padding(0, 3, 16, 0);
+        field.BackColor = Color.FromArgb(13, 24, 18);
+        field.ForeColor = ForeColor;
+        field.BorderStyle = BorderStyle.FixedSingle;
+        parent.Controls.Add(field);
     }
 
     private void AddClient()

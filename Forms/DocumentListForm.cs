@@ -5,7 +5,7 @@ using GestionMsDos.Services;
 
 namespace GestionMsDos.Forms;
 
-public sealed class DocumentListForm : Form
+public sealed class DocumentListForm : FullscreenForm
 {
     private readonly CommercialDocumentRepository _documentRepository;
     private readonly ClientRepository _clientRepository;
@@ -13,6 +13,9 @@ public sealed class DocumentListForm : Form
     private readonly CommercialDocumentType _documentType;
     private readonly DataGridView _grid = new();
     private readonly TextBox _search = new();
+    private enum InvoiceFilter { All, Draft, Validated, FromDeliveryNotes }
+    private InvoiceFilter _invoiceFilter;
+    private Button? _filterButton;
 
     public DocumentListForm(
         CommercialDocumentRepository documentRepository,
@@ -49,7 +52,7 @@ public sealed class DocumentListForm : Form
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
         Controls.Add(layout);
 
         var searchRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
@@ -78,12 +81,29 @@ public sealed class DocumentListForm : Form
             RowCount = 2
         };
         actions.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        actions.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        actions.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
         var creationActions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
         switch (documentType)
         {
             case CommercialDocumentType.Invoice:
                 AddAction(creationActions, "[INS] Nouvelle facture", () => CreateDraftDocument(CommercialDocumentType.Invoice));
+                _filterButton = new Button
+                {
+                    AutoSize = true, Height = 36, FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.FromArgb(5, 14, 10), ForeColor = Color.FromArgb(80, 255, 135),
+                    Margin = new Padding(0, 0, 8, 4)
+                };
+                _filterButton.FlatAppearance.BorderColor = ForeColor;
+                var filterMenu = new ContextMenuStrip();
+                _filterButton.ContextMenuStrip = filterMenu;
+                foreach (var filter in Enum.GetValues<InvoiceFilter>())
+                {
+                    var item = filterMenu.Items.Add(FilterLabel(filter));
+                    item.Click += (_, _) => SetInvoiceFilter(filter);
+                }
+                _filterButton.Click += (_, _) => filterMenu.Show(_filterButton, 0, _filterButton.Height);
+                Disposed += (_, _) => filterMenu.Dispose();
+                creationActions.Controls.Add(_filterButton);
                 break;
             case CommercialDocumentType.DeliveryNote:
                 AddAction(creationActions, "[INS] Nouveau BL", CreateDeliveryNote);
@@ -91,16 +111,26 @@ public sealed class DocumentListForm : Form
                 break;
             case CommercialDocumentType.Quote:
                 AddAction(creationActions, "[F2] Nouveau devis", () => CreateDraftDocument(CommercialDocumentType.Quote));
+                AddAction(creationActions, "[CONVERTIR] Devis en BL / facture", ConvertSelectedQuote);
                 break;
             case CommercialDocumentType.CreditNote:
                 AddAction(creationActions, "[F3] Nouvel avoir", () => CreateDraftDocument(CommercialDocumentType.CreditNote));
                 break;
         }
         actions.Controls.Add(creationActions, 0, 0);
-        var finalizationActions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-        AddAction(finalizationActions, "[F6] Valider brouillon", ValidateSelected);
+        var finalizationActions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true };
+        AddAction(finalizationActions,
+            documentType == CommercialDocumentType.Quote
+                ? "[F6] Accepter sans verrouiller"
+                : "[F6] Valider brouillon",
+            ValidateSelected);
         AddAction(finalizationActions, "[N°] Modifier suffixe brouillon", EditSelectedDraftNumber);
         AddAction(finalizationActions, "[PDF] Exporter", ExportSelected);
+        AddAction(finalizationActions, "[APERÇU] / Imprimer", PreviewSelected);
+        if (documentType is CommercialDocumentType.Invoice or CommercialDocumentType.DeliveryNote or CommercialDocumentType.Quote)
+        {
+            AddAction(finalizationActions, "[SUPPR] Supprimer", DeleteSelectedDocument);
+        }
         AddAction(finalizationActions, "[ESC] Fermer", Close);
         actions.Controls.Add(finalizationActions, 0, 1);
         layout.Controls.Add(actions, 0, 2);
@@ -121,6 +151,8 @@ public sealed class DocumentListForm : Form
             }
         };
         RefreshRows();
+        ApplicationDisplay.Apply(this, _search, _grid);
+        layout.RowStyles[0].Height = Math.Max(layout.RowStyles[0].Height, _search.Height + 12);
         _search.Focus();
     }
 
@@ -159,6 +191,11 @@ public sealed class DocumentListForm : Form
         if (keyData == Keys.F6)
         {
             ValidateSelected();
+            return true;
+        }
+        if (keyData == Keys.V && _documentType == CommercialDocumentType.Invoice && !_search.Focused)
+        {
+            ToggleValidatedOnly();
             return true;
         }
         if (keyData == Keys.Enter && _search.Focused)
@@ -235,9 +272,44 @@ public sealed class DocumentListForm : Form
     private void RefreshRows()
     {
         _grid.DataSource = _documentRepository.Search(_search.Text)
-            .Where(document => document.Type == _documentType)
+            .Where(document => document.Type == _documentType && (_documentType != CommercialDocumentType.Invoice
+                || _invoiceFilter switch
+                {
+                    InvoiceFilter.All => true,
+                    InvoiceFilter.Validated => document.IsValidated,
+                    InvoiceFilter.Draft => !document.IsValidated && !document.IsInvoiceFromDeliveryNotes,
+                    InvoiceFilter.FromDeliveryNotes => !document.IsValidated && document.IsInvoiceFromDeliveryNotes,
+                    _ => throw new InvalidOperationException("Filtre de factures inconnu.")
+                }))
             .ToList();
+        if (_documentType == CommercialDocumentType.Invoice)
+        {
+            var label = FilterLabel(_invoiceFilter);
+            Text = $"Factures - {label}";
+            if (_filterButton is not null)
+                _filterButton.Text = $"[FILTRE] {label}";
+        }
     }
+
+    private void ToggleValidatedOnly()
+    {
+        SetInvoiceFilter(_invoiceFilter == InvoiceFilter.Validated ? InvoiceFilter.All : InvoiceFilter.Validated);
+    }
+
+    private void SetInvoiceFilter(InvoiceFilter filter)
+    {
+        _invoiceFilter = filter;
+        RefreshRows();
+    }
+
+    private static string FilterLabel(InvoiceFilter filter) => filter switch
+    {
+        InvoiceFilter.All => "Toutes",
+        InvoiceFilter.Draft => "Brouillons",
+        InvoiceFilter.Validated => "Validées",
+        InvoiceFilter.FromDeliveryNotes => "Brouillons issus des BL",
+        _ => throw new ArgumentOutOfRangeException(nameof(filter))
+    };
 
     private void CreateDeliveryNote()
     {
@@ -245,7 +317,7 @@ public sealed class DocumentListForm : Form
             _clientRepository,
             _articleRepository,
             CommercialDocumentType.DeliveryNote,
-            printDocument: document => CommercialDocumentPrintService.Print(document, this));
+            printDocument: CommercialDocumentPrintService.Print);
         var result = form.ShowDialog(this);
         if (form.Document is null
             || (result != DialogResult.OK && !form.WasClosedAsDraft))
@@ -271,8 +343,7 @@ public sealed class DocumentListForm : Form
     private void CreateDraftDocument(CommercialDocumentType type)
     {
         using var form = new DeliveryNoteEditForm(
-            _clientRepository, _articleRepository, type, printDocument: document =>
-                CommercialDocumentPrintService.Print(document, this));
+            _clientRepository, _articleRepository, type, printDocument: CommercialDocumentPrintService.Print);
         var result = form.ShowDialog(this);
         if (form.Document is null
             || (result != DialogResult.OK && !form.WasClosedAsDraft))
@@ -282,7 +353,8 @@ public sealed class DocumentListForm : Form
 
         try
         {
-            if (!CompleteMissingDocumentArticles(form.Document))
+            if (type != CommercialDocumentType.Quote
+                && !CompleteMissingDocumentArticles(form.Document))
             {
                 return;
             }
@@ -317,7 +389,7 @@ public sealed class DocumentListForm : Form
                 _articleRepository,
                 document.Type,
                 document,
-                printDocument: draft => CommercialDocumentPrintService.Print(draft, this));
+                printDocument: CommercialDocumentPrintService.Print);
             var result = form.ShowDialog(this);
             if (form.Document is null
                 || (result != DialogResult.OK
@@ -326,11 +398,12 @@ public sealed class DocumentListForm : Form
                 return;
             }
 
-            if (!CompleteMissingDocumentArticles(form.Document))
+            if (document.Type != CommercialDocumentType.Quote
+                && !CompleteMissingDocumentArticles(form.Document))
             {
                 return;
             }
-            _documentRepository.UpdateDraftDocument(form.Document);
+            _documentRepository.UpdateDraftDocument(form.Document, form.DeliveryNumberChanges, form.InvoiceFromDeliveryNotes);
             RefreshRows();
         }
         catch (Exception ex)
@@ -358,7 +431,7 @@ public sealed class DocumentListForm : Form
                 Code = line.ArticleCode,
                 FamilyCode = line.FamilyCode,
                 Designation = line.Designation,
-                Price0 = line.UnitPriceHt
+                Price0 = line.UnitPriceHt ?? 0
             };
             using var form = new ArticleEditForm(initialArticle, allowSkip: true);
             if (form.ShowDialog(this) != DialogResult.OK || form.Article is not Article article)
@@ -399,6 +472,14 @@ public sealed class DocumentListForm : Form
             return;
         }
 
+        if (MessageBox.Show(this,
+                $"Regrouper {selected.Count} bon(s) de livraison sélectionné(s) dans une nouvelle facture brouillon ?\n" +
+                "Les bons sélectionnés seront supprimés définitivement.",
+                "Confirmer le regroupement", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
         try
         {
             var invoiceId = _documentRepository.AddDeliveryNotesToDraftInvoice(
@@ -406,7 +487,7 @@ public sealed class DocumentListForm : Form
             RefreshRows();
             var invoice = _documentRepository.GetById(invoiceId);
             MessageBox.Show(this,
-                $"{selected.Count} bon(s) de livraison sont regroupés dans {invoice.Number}.\n" +
+                $"{selected.Count} bon(s) de livraison ont été regroupés dans {invoice.Number}, puis supprimés.\n" +
                 "Ajoutez éventuellement les frais, puis validez la facture avec F6.",
                 "Facture brouillon mise à jour", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
@@ -513,9 +594,12 @@ public sealed class DocumentListForm : Form
         save.Click += (_, _) =>
         {
             var newSuffix = suffixInput.Text.Trim();
-            if (newSuffix.Length == 0 || !newSuffix.All(char.IsAsciiDigit))
+            if (newSuffix.Length == 0
+                || !newSuffix.All(char.IsAsciiLetterOrDigit)
+                || !newSuffix.Any(char.IsAsciiLetter)
+                || !newSuffix.Any(char.IsAsciiDigit))
             {
-                MessageBox.Show(form, "Saisissez uniquement des chiffres après le tiret.",
+                MessageBox.Show(form, "Le suffixe doit contenir au moins une lettre et un chiffre.",
                     "Numéro invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 suffixInput.Focus();
                 return;
@@ -560,6 +644,12 @@ public sealed class DocumentListForm : Form
                 "Aucun document sélectionné", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
+
+        if (selected.Type == CommercialDocumentType.Quote)
+        {
+            AcceptSelectedQuote(selected);
+            return;
+        }
         if (selected.IsValidated)
         {
             MessageBox.Show(this, "Ce document est déjà validé ou ne peut pas être validé depuis cette liste.",
@@ -574,9 +664,12 @@ public sealed class DocumentListForm : Form
             CommercialDocumentType.CreditNote => "l'avoir",
             _ => "le devis"
         };
+        var validationEffect = selected.Type == CommercialDocumentType.DeliveryNote
+            ? "\nLe BL sera transféré vers une facture brouillon distincte, puis supprimé définitivement."
+            : "\nUne fois validé, le document sera verrouillé.";
         if (MessageBox.Show(
                 this,
-                $"Acceptez-vous {label} ?\nUne fois validé, le document sera verrouillé.",
+                $"Acceptez-vous {label} ?{validationEffect}",
                 "Confirmation de validation",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question) != DialogResult.Yes)
@@ -620,7 +713,197 @@ public sealed class DocumentListForm : Form
             return;
         }
 
+        if (selected.Type == CommercialDocumentType.DeliveryNote)
+        {
+            MessageBox.Show(this,
+                "Le bon de livraison a été transféré dans une facture brouillon distincte, puis supprimé.",
+                "Bon de livraison traité", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         ExportPdf(selected.Id);
+    }
+
+    private void AcceptSelectedQuote(CommercialDocumentSummary selected)
+    {
+        if (selected.IsValidated)
+        {
+            MessageBox.Show(this, "Ce devis est verrouillé et ne peut pas être accepté.",
+                "Action impossible", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (MessageBox.Show(this,
+                "Marquer ce devis comme accepté ? Il restera modifiable.",
+                "Accepter le devis", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            _documentRepository.AcceptQuote(selected.Id);
+            RefreshRows();
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Impossible d'accepter le devis.\n{ex.Message}", "Erreur d'acceptation");
+        }
+    }
+
+    private void ConvertSelectedQuote()
+    {
+        if (_grid.CurrentRow?.DataBoundItem is not CommercialDocumentSummary selected
+            || selected.Type != CommercialDocumentType.Quote)
+        {
+            MessageBox.Show(this, "Sélectionnez un devis à transformer.",
+                "Aucun devis sélectionné", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var form = new Form
+        {
+            Text = "Transformer le devis",
+            StartPosition = FormStartPosition.CenterParent,
+            Size = new Size(560, 210),
+            MinimumSize = new Size(500, 190),
+            BackColor = BackColor,
+            ForeColor = ForeColor,
+            Font = Font
+        };
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 2,
+            Padding = new Padding(16)
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        form.Controls.Add(layout);
+        layout.Controls.Add(new Label
+        {
+            Text = "Nouveau document",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        }, 0, 0);
+        var target = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Dock = DockStyle.Fill,
+            BackColor = Color.FromArgb(13, 24, 18),
+            ForeColor = ForeColor,
+            FlatStyle = FlatStyle.Flat
+        };
+        target.Items.AddRange(["Bon de livraison", "Facture"]);
+        target.SelectedIndex = 0;
+        layout.Controls.Add(target, 1, 0);
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.RightToLeft
+        };
+        var convert = new Button
+        {
+            Text = "[ENTREE] Remplacer le devis",
+            AutoSize = true,
+            Height = 36,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = BackColor,
+            ForeColor = ForeColor
+        };
+        convert.FlatAppearance.BorderColor = ForeColor;
+        convert.Click += (_, _) => { form.DialogResult = DialogResult.OK; form.Close(); };
+        var cancel = new Button
+        {
+            Text = "[ESC] Annuler",
+            AutoSize = true,
+            Height = 36,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = BackColor,
+            ForeColor = ForeColor
+        };
+        cancel.FlatAppearance.BorderColor = ForeColor;
+        cancel.Click += (_, _) => { form.DialogResult = DialogResult.Cancel; form.Close(); };
+        actions.Controls.Add(convert);
+        actions.Controls.Add(cancel);
+        layout.Controls.Add(actions, 0, 1);
+        layout.SetColumnSpan(actions, 2);
+        form.AcceptButton = convert;
+        form.CancelButton = cancel;
+        if (form.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        var targetType = target.SelectedIndex == 1
+            ? CommercialDocumentType.Invoice
+            : CommercialDocumentType.DeliveryNote;
+        if (MessageBox.Show(this,
+                "Le devis sera remplacé par un brouillon modifiable. Continuer ?",
+                "Confirmer la transformation", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            _documentRepository.ConvertQuote(selected.Id, targetType);
+            var converted = _documentRepository.GetById(selected.Id);
+            RefreshRows();
+            var targetLabel = targetType == CommercialDocumentType.Invoice ? "facture" : "bon de livraison";
+            MessageBox.Show(this,
+                $"Le devis a été remplacé par un brouillon de {targetLabel} {converted.Number}.",
+                "Transformation terminée", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Impossible de transformer le devis.\n{ex.Message}", "Erreur de transformation");
+        }
+    }
+
+    private void DeleteSelectedDocument()
+    {
+        if (_grid.CurrentRow?.DataBoundItem is not CommercialDocumentSummary selected)
+        {
+            MessageBox.Show(this, "Sélectionnez un document à supprimer.",
+                "Aucun document sélectionné", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (selected.Type is not (CommercialDocumentType.Invoice or CommercialDocumentType.DeliveryNote or CommercialDocumentType.Quote))
+        {
+            MessageBox.Show(this, "Cette action est réservée aux factures, aux bons de livraison et aux devis.",
+                "Type de document invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var validatedWarning = selected.IsValidated
+            ? "\nCe document est validé. La suppression est définitive."
+            : selected.Type == CommercialDocumentType.Quote && selected.IsAccepted
+                ? "\nCe devis est accepté. La suppression est définitive."
+            : string.Empty;
+        var linkedInvoiceWarning = selected.Type == CommercialDocumentType.Invoice
+            ? "\nLes bons de livraison encore présents resteront disponibles et pourront être refacturés."
+            : string.Empty;
+        if (MessageBox.Show(this,
+                $"Supprimer {selected.TypeLabel} {selected.Number} ?{validatedWarning}{linkedInvoiceWarning}",
+                "Confirmer la suppression", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            _documentRepository.DeleteDocument(selected.Id);
+            RefreshRows();
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Impossible de supprimer le document.\n{ex.Message}", "Erreur de suppression");
+        }
     }
 
     private List<CommercialDocumentSummary> GetSelectedDocuments()
@@ -640,6 +923,23 @@ public sealed class DocumentListForm : Form
         }
 
         ExportPdf(selected.Id);
+    }
+
+    private void PreviewSelected()
+    {
+        if (_grid.CurrentRow?.DataBoundItem is not CommercialDocumentSummary selected)
+        {
+            return;
+        }
+
+        try
+        {
+            CommercialDocumentPrintService.Print(_documentRepository.GetById(selected.Id), this);
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Impossible de charger le document.\n{ex.Message}", "Erreur de lecture");
+        }
     }
 
     private void ExportPdf(int id)

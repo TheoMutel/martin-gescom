@@ -6,6 +6,7 @@ public sealed class ClientEditForm : Form
 {
     private readonly Dictionary<string, TextBox> _fields = new();
     private readonly CheckBox _showPrices = new();
+    private readonly ComboBox _category = new();
 
     public Client? Client { get; private set; }
 
@@ -13,7 +14,7 @@ public sealed class ClientEditForm : Form
     {
         Text = client is null ? "Nouveau client" : $"Modifier le client {client.Code}";
         StartPosition = FormStartPosition.CenterParent;
-        Size = new Size(720, 690);
+        Size = new Size(720, 760);
         MinimumSize = new Size(600, 560);
         BackColor = Color.FromArgb(5, 14, 10);
         ForeColor = Color.FromArgb(80, 255, 135);
@@ -24,17 +25,17 @@ public sealed class ClientEditForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 14,
+            RowCount = 16,
             AutoScroll = true,
             Padding = new Padding(16)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < 13; i++)
+        for (var i = 0; i < 15; i++)
         {
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         }
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         Controls.Add(layout);
 
         AddField(layout, 0, "Code client *", nameof(Client.Code));
@@ -43,17 +44,32 @@ public sealed class ClientEditForm : Form
         AddField(layout, 3, "Code postal", nameof(Client.PostalCode));
         AddField(layout, 4, "Ville", nameof(Client.City));
         AddField(layout, 5, "SIRET", nameof(Client.Siret));
-        AddField(layout, 6, "E-mail", nameof(Client.Email));
-        AddField(layout, 7, "Téléphone fixe", nameof(Client.Phone));
-        AddField(layout, 8, "Téléphone portable", nameof(Client.MobilePhone));
-        AddField(layout, 9, "Fax", nameof(Client.Fax));
-        AddField(layout, 10, "Contact", nameof(Client.Contact));
-        AddField(layout, 11, "RIB / IBAN", nameof(Client.Iban));
+        AddField(layout, 6, "N° TVA", nameof(Client.VatNumber));
+        AddField(layout, 7, "E-mail", nameof(Client.Email));
+        AddField(layout, 8, "Téléphone fixe", nameof(Client.Phone));
+        AddField(layout, 9, "Téléphone portable", nameof(Client.MobilePhone));
+        AddField(layout, 10, "Fax", nameof(Client.Fax));
+        AddField(layout, 11, "Contact", nameof(Client.Contact));
+        AddField(layout, 12, "RIB / IBAN", nameof(Client.Iban));
+
+        layout.Controls.Add(new Label
+        {
+            Text = "Type client",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        }, 0, 13);
+        _category.DropDownStyle = ComboBoxStyle.DropDownList;
+        _category.BackColor = Color.FromArgb(13, 24, 18);
+        _category.ForeColor = ForeColor;
+        _category.FlatStyle = FlatStyle.Flat;
+        _category.Items.AddRange(["Non défini", "Artisan", "Particulier"]);
+        _category.SelectedIndex = 0;
+        layout.Controls.Add(_category, 1, 13);
 
         _showPrices.Text = "Afficher les prix sur les bons de livraison";
         _showPrices.AutoSize = true;
         _showPrices.Checked = true;
-        layout.Controls.Add(_showPrices, 1, 12);
+        layout.Controls.Add(_showPrices, 1, 14);
 
         var actions = new FlowLayoutPanel
         {
@@ -66,7 +82,7 @@ public sealed class ClientEditForm : Form
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         actions.Controls.Add(save);
         actions.Controls.Add(cancel);
-        layout.Controls.Add(actions, 0, 13);
+        layout.Controls.Add(actions, 0, 15);
         layout.SetColumnSpan(actions, 2);
         AcceptButton = save;
         CancelButton = cancel;
@@ -88,6 +104,12 @@ public sealed class ClientEditForm : Form
             }
             _fields[nameof(Client.Code)].ReadOnly = true;
             _showPrices.Checked = client.ShowPrices;
+            _category.SelectedIndex = client.Category switch
+            {
+                ClientCategory.Artisan => 1,
+                ClientCategory.Particulier => 2,
+                _ => 0
+            };
         }
 
         Shown += (_, _) => _fields[nameof(Client.Code)].Focus();
@@ -110,7 +132,7 @@ public sealed class ClientEditForm : Form
             BorderStyle = BorderStyle.FixedSingle,
             MaxLength = name switch
             {
-                nameof(Client.Code) => 20,
+                nameof(Client.Code) => Client.MaxNewCodeLength,
                 nameof(Client.Siret) => 14,
                 _ => 200
             }
@@ -130,9 +152,9 @@ public sealed class ClientEditForm : Form
             return;
         }
 
-        if (code.Length > 20)
+        if (!_fields[nameof(Client.Code)].ReadOnly && code.Length > Client.MaxNewCodeLength)
         {
-            MessageBox.Show(this, "Le code client doit comporter au maximum 20 caractères.",
+            MessageBox.Show(this, $"Le code client doit comporter au maximum {Client.MaxNewCodeLength} caractères.",
                 "Code client invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -147,13 +169,20 @@ public sealed class ClientEditForm : Form
             PostalCode = _fields[nameof(Client.PostalCode)].Text,
             City = _fields[nameof(Client.City)].Text,
             Siret = _fields[nameof(Client.Siret)].Text,
+            VatNumber = _fields[nameof(Client.VatNumber)].Text,
             Email = email,
             Phone = _fields[nameof(Client.Phone)].Text,
             MobilePhone = _fields[nameof(Client.MobilePhone)].Text,
             Fax = _fields[nameof(Client.Fax)].Text,
             Contact = _fields[nameof(Client.Contact)].Text,
             Iban = _fields[nameof(Client.Iban)].Text,
-            ShowPrices = _showPrices.Checked
+            ShowPrices = _showPrices.Checked,
+            Category = _category.SelectedIndex switch
+            {
+                1 => ClientCategory.Artisan,
+                2 => ClientCategory.Particulier,
+                _ => ClientCategory.Unspecified
+            }
         };
         DialogResult = DialogResult.OK;
         Close();

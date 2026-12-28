@@ -12,6 +12,7 @@ internal static class Program
         try
         {
             Database.Initialize();
+            ApplicationDisplay.FontSize = new ApplicationDisplaySettingsRepository().GetFontSize();
         }
         catch (Exception ex)
         {

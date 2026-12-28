@@ -1,14 +1,19 @@
 using GestionMsDos.Data;
 using GestionMsDos.Domain;
+using GestionMsDos.Services;
 
 namespace GestionMsDos.Forms;
 
-public sealed class MainForm : Form
+public sealed class MainForm : FullscreenForm
 {
-    private readonly Panel _curtain;
     private readonly Button _clientsButton;
     private readonly Button _articlesButton;
     private readonly List<Button> _moduleButtons = [];
+    private readonly ApplicationUpdateService _updateService = new();
+    private readonly CancellationTokenSource _updateCancellation = new();
+    private readonly Label _status;
+    private bool _checkingForUpdate;
+    private bool _installingUpdate;
     private int _selectedModule;
 
     public MainForm()
@@ -71,11 +76,18 @@ public sealed class MainForm : Form
         _clientsButton = AddModuleButton(menu, "[F1]  FICHIER CLIENTS", OpenClients);
         _articlesButton = AddModuleButton(menu, "[F12] FICHIER ARTICLES", OpenArticles);
         AddModuleButton(menu, "[F2]  FACTURES", () => OpenDocuments(CommercialDocumentType.Invoice));
+        AddMenuButton(menu, "[VENTE] COMPTANT", OpenCashSale);
         AddModuleButton(menu, "[F3]  BONS DE LIVRAISON", () => OpenDocuments(CommercialDocumentType.DeliveryNote));
         AddModuleButton(menu, "[F4]  DEVIS", () => OpenDocuments(CommercialDocumentType.Quote));
         AddModuleButton(menu, "[F5]  AVOIRS", () => OpenDocuments(CommercialDocumentType.CreditNote));
         AddModuleButton(menu, "[F6]  GESTION TVA", OpenVatRates);
-        AddModuleButton(menu, "[F7]  POLICE / TAILLE PDF", OpenDocumentOutputSettings);
+        AddModuleButton(menu, "[F7]  MISE EN PAGE PDF", OpenDocumentOutputSettings);
+        AddMenuButton(menu, "[TAILLE] AFFICHAGE", OpenApplicationDisplaySettings);
+        AddMenuButton(menu, "[COMPTES] FAMILLES", OpenFamilyAccounts);
+        AddMenuButton(menu, "[EXPORT] COMPTA (USB)", OpenAccountingExport);
+        AddMenuButton(menu, "[SAUVEGARDER] DONNÉES", BackupData);
+        AddMenuButton(menu, "[IMPORTER] SAUVEGARDE", ImportBackup);
+        AddMenuButton(menu, "[MAJ] RECHERCHER MISE À JOUR", CheckForUpdateManually);
         AddMenuButton(menu, "[ESC] QUITTER", Close);
 
         var welcome = new Label
@@ -94,11 +106,11 @@ public sealed class MainForm : Form
                    F5   : avoirs
                    F6   : gestion des taux de TVA
                    F7   : police et taille des documents
+                   Sauvegarder : copier les données sur une clé USB
+                   Export compta : écritures pour Oxygène sur clé USB
+                   Importer : restaurer une sauvegarde depuis une clé USB
                    ENTREE: ouvrir le module sélectionné
                    ECHAP : revenir / quitter
-                   V    : masquer / afficher l'écran
-
-                   Les données sont enregistrées localement sur ce PC.
                    """,
             Padding = new Padding(30),
             BorderStyle = BorderStyle.FixedSingle,
@@ -107,43 +119,30 @@ public sealed class MainForm : Form
         };
         body.Controls.Add(welcome, 1, 0);
 
-        var status = new Label
+        _status = new Label
         {
             Dock = DockStyle.Fill,
-            Text = "F1 CLIENTS   F12 ARTICLES   F2 FACTURES   F3 BL   F4 DEVIS   F5 AVOIRS   F6 TVA   F7 PDF",
+            Text = $"Version {ApplicationUpdateService.CurrentVersion:3}   |   F1 CLIENTS   F12 ARTICLES   F2 FACTURES   F3 BL   F4 DEVIS   F5 AVOIRS   F6 TVA   F7 PDF",
             ForeColor = Color.FromArgb(0, 220, 230),
             TextAlign = ContentAlignment.MiddleLeft
         };
-        layout.Controls.Add(status, 0, 2);
+        layout.Controls.Add(_status, 0, 2);
 
-        _curtain = new Panel
+        Shown += async (_, _) =>
         {
-            Dock = DockStyle.Fill,
-            BackColor = Color.Black,
-            Visible = false,
-            Cursor = Cursors.Hand
+            _clientsButton.Focus();
+            await CheckForUpdateAsync(silent: true);
         };
-        _curtain.Controls.Add(new Label
+        FormClosing += (_, _) => _updateCancellation.Cancel();
+        FormClosed += (_, _) =>
         {
-            Dock = DockStyle.Fill,
-            Text = "ECRAN MASQUE\nAppuyez sur une touche pour reprendre",
-            ForeColor = Color.White,
-            Font = new Font("Consolas", 16),
-            TextAlign = ContentAlignment.MiddleCenter
-        });
-        Controls.Add(_curtain);
-        _curtain.BringToFront();
-        Shown += (_, _) => _clientsButton.Focus();
+            _updateService.Dispose();
+            _updateCancellation.Dispose();
+        };
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (_curtain.Visible)
-        {
-            _curtain.Visible = false;
-            return true;
-        }
-
         switch (keyData)
         {
             case Keys.F1:
@@ -220,10 +219,6 @@ public sealed class MainForm : Form
                 _selectedModule = Math.Min(_selectedModule + 1, _moduleButtons.Count - 1);
                 FocusSelectedModule();
                 return true;
-            case Keys.V:
-                _curtain.Visible = true;
-                _curtain.BringToFront();
-                return true;
             case Keys.Escape:
                 Close();
                 return true;
@@ -283,9 +278,44 @@ public sealed class MainForm : Form
         form.ShowDialog(this);
     }
 
+    private void OpenCashSale()
+    {
+        using var form = new DeliveryNoteEditForm(
+            new ClientRepository(), new ArticleRepository(), CommercialDocumentType.Invoice,
+            printDocument: CommercialDocumentPrintService.Print, cashSale: true,
+            completeCashSale: document => new CommercialDocumentRepository().CompleteCashSale(document));
+        if (form.ShowDialog(this) == DialogResult.OK && form.Document is not null)
+        {
+            OfferCashSalePrint(form.Document, CommercialDocumentPrintService.Print);
+        }
+    }
+
+    private void OfferCashSalePrint(CommercialDocument document, Action<CommercialDocument, IWin32Window> printDocument)
+    {
+        var answer = MessageBox.Show(this,
+            "Vente comptant validée puis supprimée. Elle ne figure pas dans l'historique ni l'export comptable.\n\nVoulez-vous l'imprimer ?",
+            "Vente comptant", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (answer == DialogResult.Yes)
+        {
+            printDocument(document, this);
+        }
+    }
+
     private void OpenVatRates()
     {
         using var form = new VatRateSettingsForm(new VatRateRepository());
+        form.ShowDialog(this);
+    }
+
+    private void OpenFamilyAccounts()
+    {
+        using var form = new FamilyAccountsForm(new AccountingRepository());
+        form.ShowDialog(this);
+    }
+
+    private void OpenAccountingExport()
+    {
+        using var form = new AccountingExportForm(new AccountingRepository(), new AccountingExportService());
         form.ShowDialog(this);
     }
 
@@ -293,6 +323,251 @@ public sealed class MainForm : Form
     {
         using var form = new DocumentOutputSettingsForm(new DocumentOutputSettingsRepository());
         form.ShowDialog(this);
+    }
+
+    private void OpenApplicationDisplaySettings()
+    {
+        try
+        {
+            using var form = new ApplicationDisplaySettingsForm(new ApplicationDisplaySettingsRepository());
+            form.ShowDialog(this);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, $"Impossible d'ouvrir les réglages d'affichage.\n{exception.Message}",
+                "Erreur d'affichage", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private async void CheckForUpdateManually()
+    {
+        await CheckForUpdateAsync(silent: false);
+    }
+
+    private async Task CheckForUpdateAsync(bool silent)
+    {
+        if (_checkingForUpdate || _installingUpdate || IsDisposed)
+            return;
+
+        _checkingForUpdate = true;
+        _status.Text = $"Version {ApplicationUpdateService.CurrentVersion:3}   |   Recherche de mise à jour...";
+        try
+        {
+            var update = await _updateService.CheckAsync(_updateCancellation.Token);
+            if (update is null)
+            {
+                _status.Text = $"Version {ApplicationUpdateService.CurrentVersion:3}   |   Application à jour";
+                if (!silent)
+                {
+                    MessageBox.Show(this,
+                        $"MARTIN GESCOM est à jour.\n\nVersion installée : {ApplicationUpdateService.CurrentVersion:3}",
+                        "Aucune mise à jour", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                return;
+            }
+
+            _status.Text = $"Version {ApplicationUpdateService.CurrentVersion:3}   |   Mise à jour {update.AvailableVersion:3} disponible";
+            using var dialog = new ApplicationUpdateForm(update);
+            if (dialog.ShowDialog(this) != DialogResult.Yes)
+                return;
+
+            var download = MessageBox.Show(this,
+                $"Installer la version {update.AvailableVersion:3} ?\n\n" +
+                "L'application se fermera, sera mise à jour, puis redémarrera. Vos données seront conservées.",
+                "Installer la mise à jour",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2);
+            if (download != DialogResult.Yes)
+                return;
+
+            _installingUpdate = true;
+            _status.Text = "Téléchargement et vérification de la mise à jour...";
+            await _updateService.PrepareAndLaunchAsync(update, _updateCancellation.Token);
+            Close();
+        }
+        catch (OperationCanceledException)
+        {
+            if (!IsDisposed)
+                _status.Text = $"Version {ApplicationUpdateService.CurrentVersion:3}   |   Vérification annulée";
+        }
+        catch (Exception exception)
+        {
+            if (IsDisposed)
+                return;
+            _status.Text = $"Version {ApplicationUpdateService.CurrentVersion:3}   |   Mise à jour impossible";
+            WriteUpdateError(exception);
+            if (!silent)
+            {
+                MessageBox.Show(this,
+                    $"Impossible de mettre à jour l'application.\n{exception.Message}",
+                    "Erreur de mise à jour",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            _checkingForUpdate = false;
+        }
+    }
+
+    private static void WriteUpdateError(Exception exception)
+    {
+        try
+        {
+            var directory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "GestionMsDos");
+            Directory.CreateDirectory(directory);
+            File.AppendAllText(Path.Combine(directory, "update.log"),
+                $"[{DateTime.Now:O}] {exception}\r\n");
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private void BackupData()
+    {
+        DriveInfo? drive;
+        while (true)
+        {
+            try
+            {
+                drive = UsbBackupService.FindReadyUsbDrive();
+            }
+            catch (Exception exception)
+            {
+                MessageBox.Show(this,
+                    $"Impossible de rechercher une clé USB.\n{exception.Message}",
+                    "Erreur de sauvegarde", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            if (drive is not null)
+            {
+                break;
+            }
+
+            if (MessageBox.Show(this,
+                    "Aucune clé USB n'a été détectée. Insérez une clé USB, puis choisissez Oui pour réessayer.",
+                    "Clé USB requise", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
+                    MessageBoxDefaultButton.Button1) != DialogResult.Yes)
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            var backupDirectory = UsbBackupService.CreateBackup(drive);
+            MessageBox.Show(this,
+                $"Sauvegarde terminée.\n\nDossier : {backupDirectory}",
+                "Sauvegarde réussie", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this,
+                $"Impossible d'effectuer la sauvegarde.\n{exception.Message}",
+                "Erreur de sauvegarde", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void ImportBackup()
+    {
+        DriveInfo? drive;
+        while (true)
+        {
+            try
+            {
+                drive = UsbBackupService.FindReadyUsbDrive();
+            }
+            catch (Exception exception)
+            {
+                MessageBox.Show(this,
+                    $"Impossible de rechercher une clé USB.\n{exception.Message}",
+                    "Erreur d'import", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            if (drive is not null)
+            {
+                break;
+            }
+
+            if (MessageBox.Show(this,
+                    "Aucune clé USB n'a été détectée. Insérez une clé USB, puis choisissez Oui pour réessayer.",
+                    "Clé USB requise", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
+                    MessageBoxDefaultButton.Button1) != DialogResult.Yes)
+            {
+                return;
+            }
+        }
+
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Sélectionner la sauvegarde à importer",
+            InitialDirectory = drive.RootDirectory.FullName,
+            FileName = "gestion.db",
+            Filter = "Sauvegarde MARTIN GESCOM (gestion.db)|gestion.db",
+            CheckFileExists = true,
+            Multiselect = false
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        var selectedFile = Path.GetFullPath(dialog.FileName);
+        var selectedDirectory = Path.GetDirectoryName(selectedFile);
+        if (!string.Equals(Path.GetFileName(selectedFile), "gestion.db", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(
+                Path.GetPathRoot(selectedFile),
+                drive.RootDirectory.FullName,
+                StringComparison.OrdinalIgnoreCase)
+            || selectedDirectory is null
+            || !Path.GetFileName(selectedDirectory).StartsWith("Sauvegarde_", StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(this,
+                "Sélectionnez le fichier gestion.db situé dans un dossier de sauvegarde créé par l'application sur cette clé USB.",
+                "Sauvegarde invalide", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (MessageBox.Show(this,
+                "L'import va remplacer toutes les données actuelles (factures, devis, avoirs, BL, clients et articles). Cette opération est irréversible.\n\nContinuer ?",
+                "Confirmer le remplacement des données",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!drive.IsReady)
+            {
+                throw new IOException("La clé USB n'est plus disponible.");
+            }
+
+            Database.RestoreFrom(selectedFile);
+            Database.Initialize();
+            ApplicationDisplay.FontSize = new ApplicationDisplaySettingsRepository().GetFontSize();
+            MessageBox.Show(this,
+                "La sauvegarde a été importée. Les données actuelles ont été remplacées.",
+                "Import terminé", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this,
+                $"Impossible d'importer la sauvegarde.\n{exception.Message}",
+                "Erreur d'import", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private void FocusSelectedModule()

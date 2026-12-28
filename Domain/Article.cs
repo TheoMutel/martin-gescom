@@ -6,6 +6,7 @@ public sealed class Article
     public string FamilyCode { get; set; } = string.Empty;
     public string Barcode { get; set; } = string.Empty;
     public string Designation { get; set; } = string.Empty;
+    public string Notes { get; set; } = string.Empty;
     public decimal Price0 { get; set; }
     public decimal Price1 { get; set; }
     public decimal Price2 { get; set; }

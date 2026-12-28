@@ -8,17 +8,22 @@ public sealed class ArticleEditForm : Form
     private readonly TextBox _familyCode = new();
     private readonly TextBox _barcode = new();
     private readonly TextBox _designation = new();
+    private readonly TextBox _notes = new();
+    private readonly bool _allowSkip;
+    private readonly string _existingNotes;
     private readonly TextBox[] _prices = new TextBox[6];
 
     public Article? Article { get; private set; }
 
     public ArticleEditForm(Article? article = null, bool allowSkip = false)
     {
+        _allowSkip = allowSkip;
+        _existingNotes = article?.Notes ?? string.Empty;
         Text = allowSkip
             ? $"Enregistrer l'article {article?.Code} au catalogue"
             : article is null ? "Nouvel article" : $"Modifier l'article {article.Code}";
         StartPosition = FormStartPosition.CenterParent;
-        Size = new Size(700, 620);
+        Size = new Size(700, 690);
         MinimumSize = new Size(600, 520);
         BackColor = Color.FromArgb(5, 14, 10);
         ForeColor = Color.FromArgb(80, 255, 135);
@@ -29,7 +34,7 @@ public sealed class ArticleEditForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 11,
+            RowCount = 12,
             Padding = new Padding(18)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
@@ -38,6 +43,7 @@ public sealed class ArticleEditForm : Form
         {
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         }
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(layout);
 
@@ -65,6 +71,12 @@ public sealed class ArticleEditForm : Form
             }, 0, 4 + i);
             layout.Controls.Add(priceInput, 1, 4 + i);
         }
+        if (!allowSkip)
+        {
+            AddTextField(layout, 10, "Note interne", _notes, 2000);
+            _notes.Multiline = true;
+            _notes.ScrollBars = ScrollBars.Vertical;
+        }
 
         var actions = new FlowLayoutPanel
         {
@@ -77,7 +89,7 @@ public sealed class ArticleEditForm : Form
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         actions.Controls.Add(save);
         actions.Controls.Add(cancel);
-        layout.Controls.Add(actions, 0, 10);
+        layout.Controls.Add(actions, 0, 11);
         layout.SetColumnSpan(actions, 2);
         AcceptButton = save;
         CancelButton = cancel;
@@ -89,6 +101,7 @@ public sealed class ArticleEditForm : Form
             _familyCode.Text = article.FamilyCode;
             _barcode.Text = article.Barcode;
             _designation.Text = article.Designation;
+            _notes.Text = article.Notes;
             var values = new[]
             {
                 article.Price0, article.Price1, article.Price2,
@@ -160,6 +173,7 @@ public sealed class ArticleEditForm : Form
             FamilyCode = familyCode,
             Barcode = _barcode.Text,
             Designation = designation,
+            Notes = _allowSkip ? _existingNotes : _notes.Text,
             Price0 = prices[0],
             Price1 = prices[1],
             Price2 = prices[2],
