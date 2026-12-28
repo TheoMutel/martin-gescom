@@ -2,7 +2,7 @@ using GestionMsDos.Domain;
 
 namespace GestionMsDos.Forms;
 
-public sealed class InvoiceFromDeliveryForm : Form
+public sealed class InvoiceFromDeliveryForm : FullscreenForm
 {
     private readonly DateTimePicker _date = new();
     private readonly TextBox _paymentTerms = new();

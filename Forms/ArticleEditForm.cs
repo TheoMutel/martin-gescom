@@ -8,15 +8,22 @@ public sealed class ArticleEditForm : Form
     private readonly TextBox _familyCode = new();
     private readonly TextBox _barcode = new();
     private readonly TextBox _designation = new();
-    private readonly NumericUpDown[] _prices = new NumericUpDown[6];
+    private readonly TextBox _notes = new();
+    private readonly bool _allowSkip;
+    private readonly string _existingNotes;
+    private readonly TextBox[] _prices = new TextBox[6];
 
     public Article? Article { get; private set; }
 
-    public ArticleEditForm(Article? article = null)
+    public ArticleEditForm(Article? article = null, bool allowSkip = false)
     {
-        Text = article is null ? "Nouvel article" : $"Modifier l'article {article.Code}";
+        _allowSkip = allowSkip;
+        _existingNotes = article?.Notes ?? string.Empty;
+        Text = allowSkip
+            ? $"Enregistrer l'article {article?.Code} au catalogue"
+            : article is null ? "Nouvel article" : $"Modifier l'article {article.Code}";
         StartPosition = FormStartPosition.CenterParent;
-        Size = new Size(700, 620);
+        Size = new Size(700, 690);
         MinimumSize = new Size(600, 520);
         BackColor = Color.FromArgb(5, 14, 10);
         ForeColor = Color.FromArgb(80, 255, 135);
@@ -27,7 +34,7 @@ public sealed class ArticleEditForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 11,
+            RowCount = 12,
             Padding = new Padding(18)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
@@ -36,6 +43,7 @@ public sealed class ArticleEditForm : Form
         {
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         }
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(layout);
 
@@ -45,24 +53,29 @@ public sealed class ArticleEditForm : Form
         AddTextField(layout, 3, "Désignation *", _designation, 200);
         for (var i = 0; i < _prices.Length; i++)
         {
-            _prices[i] = new NumericUpDown
+            var priceInput = new TextBox
             {
                 Dock = DockStyle.Left,
                 Width = 180,
-                DecimalPlaces = 2,
-                Minimum = 0,
-                Maximum = 999999999,
-                ThousandsSeparator = true,
                 BackColor = Color.FromArgb(13, 24, 18),
-                ForeColor = Color.FromArgb(80, 255, 135)
+                ForeColor = Color.FromArgb(80, 255, 135),
+                BorderStyle = BorderStyle.FixedSingle
             };
+            priceInput.Enter += (_, _) => priceInput.SelectAll();
+            _prices[i] = priceInput;
             layout.Controls.Add(new Label
             {
-                Text = $"Tarif {i} (€)",
+                Text = $"Tarif {i + 1} (€)",
                 Dock = DockStyle.Fill,
                 TextAlign = ContentAlignment.MiddleLeft
             }, 0, 4 + i);
-            layout.Controls.Add(_prices[i], 1, 4 + i);
+            layout.Controls.Add(priceInput, 1, 4 + i);
+        }
+        if (!allowSkip)
+        {
+            AddTextField(layout, 10, "Note interne", _notes, 2000);
+            _notes.Multiline = true;
+            _notes.ScrollBars = ScrollBars.Vertical;
         }
 
         var actions = new FlowLayoutPanel
@@ -70,13 +83,13 @@ public sealed class ArticleEditForm : Form
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.RightToLeft
         };
-        var save = MakeButton("[ENTREE] Enregistrer");
+        var save = MakeButton(allowSkip ? "[ENTREE] Enregistrer l'article" : "[ENTREE] Enregistrer");
         save.Click += (_, _) => Save();
-        var cancel = MakeButton("[ESC] Annuler");
+        var cancel = MakeButton(allowSkip ? "Ne pas enregistrer" : "[ESC] Annuler");
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         actions.Controls.Add(save);
         actions.Controls.Add(cancel);
-        layout.Controls.Add(actions, 0, 10);
+        layout.Controls.Add(actions, 0, 11);
         layout.SetColumnSpan(actions, 2);
         AcceptButton = save;
         CancelButton = cancel;
@@ -88,6 +101,7 @@ public sealed class ArticleEditForm : Form
             _familyCode.Text = article.FamilyCode;
             _barcode.Text = article.Barcode;
             _designation.Text = article.Designation;
+            _notes.Text = article.Notes;
             var values = new[]
             {
                 article.Price0, article.Price1, article.Price2,
@@ -95,7 +109,7 @@ public sealed class ArticleEditForm : Form
             };
             for (var i = 0; i < values.Length; i++)
             {
-                _prices[i].Value = Math.Clamp(values[i], _prices[i].Minimum, _prices[i].Maximum);
+                _prices[i].Text = values[i] == 0 ? string.Empty : DecimalInput.Format(values[i]);
             }
         }
 
@@ -132,18 +146,25 @@ public sealed class ArticleEditForm : Form
             return;
         }
 
-        if (code.Length is < 16 or > 20 || code.Any(character => !char.IsLetterOrDigit(character)))
+        if (code.Length > 20)
         {
-            MessageBox.Show(this, "Le code article doit être alphanumérique et comporter de 16 à 20 caractères.",
+            MessageBox.Show(this, "Le code article doit comporter au maximum 20 caractères.",
                 "Code article invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _code.Focus();
             return;
         }
-        if (familyCode.Any(character => !char.IsLetterOrDigit(character)))
+
+        var prices = new decimal[_prices.Length];
+        for (var i = 0; i < _prices.Length; i++)
         {
-            MessageBox.Show(this, "Le code famille doit être alphanumérique.",
-                "Code famille invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            _familyCode.Focus();
-            return;
+            if (!DecimalInput.TryParse(_prices[i], out prices[i]) || prices[i] < 0)
+            {
+                MessageBox.Show(this,
+                    $"Le tarif {i} doit être un montant positif ou nul. La virgule et le point sont acceptés.",
+                    "Tarif invalide", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _prices[i].Focus();
+                return;
+            }
         }
 
         Article = new Article
@@ -152,12 +173,13 @@ public sealed class ArticleEditForm : Form
             FamilyCode = familyCode,
             Barcode = _barcode.Text,
             Designation = designation,
-            Price0 = _prices[0].Value,
-            Price1 = _prices[1].Value,
-            Price2 = _prices[2].Value,
-            Price3 = _prices[3].Value,
-            Price4 = _prices[4].Value,
-            Price5 = _prices[5].Value
+            Notes = _allowSkip ? _existingNotes : _notes.Text,
+            Price0 = prices[0],
+            Price1 = prices[1],
+            Price2 = prices[2],
+            Price3 = prices[3],
+            Price4 = prices[4],
+            Price5 = prices[5]
         };
         DialogResult = DialogResult.OK;
         Close();

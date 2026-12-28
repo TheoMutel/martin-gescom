@@ -1,14 +1,22 @@
 using System.Globalization;
 using GestionMsDos.Domain;
+using GestionMsDos.Services;
 using Microsoft.Data.Sqlite;
 
 namespace GestionMsDos.Data;
 
 public sealed class CommercialDocumentRepository
 {
+    private const int FirstInvoiceNumber = 22975;
+    private readonly Func<SqliteConnection> _openConnection;
+
+    public CommercialDocumentRepository() : this(Database.OpenConnection) { }
+
+    internal CommercialDocumentRepository(Func<SqliteConnection> openConnection) => _openConnection = openConnection;
+
     public List<CommercialDocumentSummary> Search(string search)
     {
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT d.Id, d.DocumentType, d.Number, d.DocumentDate, d.ClientCode, d.ClientName,
@@ -31,7 +39,13 @@ public sealed class CommercialDocumentRepository
                        JOIN Documents invoice ON invoice.Id = link.InvoiceDocumentId
                        WHERE link.DeliveryDocumentId = d.Id
                          AND invoice.IsValidated = 0
-                   ) THEN 1 ELSE 0 END
+                   ) THEN 1 ELSE 0 END,
+                   CASE WHEN d.DocumentType = 'Invoice' AND COALESCE(d.InvoiceFromDeliveryNotes, EXISTS (
+                       SELECT 1
+                       FROM InvoiceDeliveryLinks link
+                       WHERE link.InvoiceDocumentId = d.Id
+                   )) THEN 1 ELSE 0 END,
+                   d.IsAccepted
             FROM Documents d
             LEFT JOIN DocumentLines l ON l.DocumentId = d.Id
             WHERE $search = ''
@@ -41,9 +55,9 @@ public sealed class CommercialDocumentRepository
                OR EXISTS (
                    SELECT 1
                    FROM DocumentLines familyLine
-                   JOIN Articles article ON article.Code = familyLine.ArticleCode
+                   LEFT JOIN Articles article ON article.Code = familyLine.ArticleCode
                    WHERE familyLine.DocumentId = d.Id
-                     AND article.FamilyCode LIKE $pattern
+                     AND COALESCE(NULLIF(familyLine.FamilyCode, ''), article.FamilyCode) LIKE $pattern
                )
             GROUP BY d.Id
             ORDER BY d.DocumentDate DESC, d.Id DESC;
@@ -67,7 +81,9 @@ public sealed class CommercialDocumentRepository
                 TotalVat = Convert.ToDecimal(reader.GetValue(7)),
                 IsValidated = reader.GetInt64(8) != 0,
                 IsInvoiced = reader.GetInt64(9) != 0,
-                HasDraftInvoice = reader.GetInt64(10) != 0
+                HasDraftInvoice = reader.GetInt64(10) != 0,
+                IsInvoiceFromDeliveryNotes = reader.GetInt64(11) != 0,
+                IsAccepted = reader.GetInt64(12) != 0
             });
         }
 
@@ -76,13 +92,17 @@ public sealed class CommercialDocumentRepository
 
     public CommercialDocument GetById(int id)
     {
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT Id, DocumentType, Number, DocumentDate, ClientCode, ClientName,
                    ClientAddress, ClientPostalCode, ClientCity, ClientSiret,
                    ClientMobilePhone, ClientShowPrices, PaymentTerms, IsValidated,
-                   BillingFeeHt, FeeVatRate
+                   BillingFeeHt, FeeVatRate, IsAccepted,
+                   COALESCE((SELECT VatNumber FROM DocumentVatNumbers WHERE DocumentId = Documents.Id), ''),
+                   CASE WHEN DocumentType = 'Invoice' THEN COALESCE(InvoiceFromDeliveryNotes,
+                       EXISTS (SELECT 1 FROM InvoiceDeliveryLinks WHERE InvoiceDocumentId = Documents.Id))
+                       ELSE 0 END
             FROM Documents
             WHERE Id = $id;
             """;
@@ -122,7 +142,7 @@ public sealed class CommercialDocumentRepository
         }
 
         ValidateDocument(document);
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var transaction = connection.BeginTransaction();
         var id = InsertDocument(connection, transaction, document);
         InsertLines(connection, transaction, id, document.Lines);
@@ -130,7 +150,26 @@ public sealed class CommercialDocumentRepository
         return id;
     }
 
-    public void UpdateDraftDocument(CommercialDocument document)
+    public void CompleteCashSale(CommercialDocument document)
+    {
+        if (document.Type != CommercialDocumentType.Invoice || document.Id != 0 || document.IsValidated)
+        {
+            throw new ArgumentException("La vente comptant doit être une nouvelle facture.", nameof(document));
+        }
+
+        ValidateDocument(document);
+        using var connection = _openConnection();
+        using var transaction = connection.BeginTransaction();
+        InsertDocument(connection, transaction, document);
+        InsertLines(connection, transaction, document.Id, document.Lines);
+        DeleteDocumentRecord(connection, transaction, document.Id);
+        transaction.Commit();
+        document.Number = string.Empty;
+        document.IsValidated = true;
+    }
+
+    public void UpdateDraftDocument(CommercialDocument document, IReadOnlyDictionary<string, string>? deliveryNumberChanges = null,
+        bool? invoiceFromDeliveryNotes = null)
     {
         if (document.Id <= 0 || document.IsValidated)
         {
@@ -138,13 +177,15 @@ public sealed class CommercialDocumentRepository
         }
 
         ValidateDocument(document);
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var transaction = connection.BeginTransaction();
         var current = LoadDocument(connection, transaction, document.Id);
         if (current.IsValidated || current.Type != document.Type)
         {
             throw new InvalidOperationException("Le document n'existe plus en brouillon ou son type ne correspond pas.");
         }
+        if (invoiceFromDeliveryNotes.HasValue && current.Type != CommercialDocumentType.Invoice)
+            throw new InvalidOperationException("Seule une facture brouillon peut changer de catégorie.");
 
         if (current.Type == CommercialDocumentType.Invoice && current.DeliveryNoteNumbers.Count > 0
             && !string.Equals(current.Client.Code, document.Client.Code, StringComparison.OrdinalIgnoreCase))
@@ -157,7 +198,8 @@ public sealed class CommercialDocumentRepository
             update.Transaction = transaction;
             update.CommandText = """
                 UPDATE Documents
-                SET DocumentDate = $date,
+                SET Number = $number,
+                    DocumentDate = $date,
                     ClientCode = $clientCode,
                     ClientName = $clientName,
                     ClientAddress = $address,
@@ -165,9 +207,14 @@ public sealed class CommercialDocumentRepository
                     ClientCity = $city,
                     ClientSiret = $siret,
                     ClientMobilePhone = $mobilePhone,
-                    ClientShowPrices = $showPrices
+                    ClientShowPrices = $showPrices,
+                    InvoiceFromDeliveryNotes = COALESCE($invoiceFromDeliveryNotes, InvoiceFromDeliveryNotes),
+                    IsAccepted = 0
                 WHERE Id = $id AND IsValidated = 0;
                 """;
+            update.Parameters.AddWithValue("$number", string.IsNullOrWhiteSpace(document.Number)
+                ? current.Number
+                : document.Number.Trim());
             update.Parameters.AddWithValue("$date", document.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
             update.Parameters.AddWithValue("$clientCode", document.Client.Code);
             update.Parameters.AddWithValue("$clientName", document.Client.Name);
@@ -177,10 +224,37 @@ public sealed class CommercialDocumentRepository
             update.Parameters.AddWithValue("$siret", document.Client.Siret);
             update.Parameters.AddWithValue("$mobilePhone", document.Client.MobilePhone);
             update.Parameters.AddWithValue("$showPrices", document.Client.ShowPrices ? 1 : 0);
+            update.Parameters.AddWithValue("$invoiceFromDeliveryNotes",
+                invoiceFromDeliveryNotes is bool category ? (object)(category ? 1 : 0) : DBNull.Value);
             update.Parameters.AddWithValue("$id", document.Id);
             if (update.ExecuteNonQuery() != 1)
             {
                 throw new InvalidOperationException("Le document n'existe plus en brouillon.");
+            }
+        }
+        document.Number = string.IsNullOrWhiteSpace(document.Number) ? current.Number : document.Number.Trim();
+        document.IsAccepted = false;
+        SaveDocumentVatNumber(connection, transaction, document.Id, document.Client.VatNumber);
+
+        if (deliveryNumberChanges is not null)
+        {
+            foreach (var (oldNumber, newNumber) in deliveryNumberChanges)
+            {
+                if (current.Type != CommercialDocumentType.Invoice
+                    || string.IsNullOrWhiteSpace(newNumber)
+                    || !current.DeliveryNoteNumbers.Contains(oldNumber))
+                    throw new InvalidOperationException("La référence du bon de livraison est invalide.");
+                using var updateLink = connection.CreateCommand();
+                updateLink.Transaction = transaction;
+                updateLink.CommandText = """
+                    UPDATE InvoiceDeliveryLinks SET DeliveryNoteNumber = $newNumber
+                    WHERE InvoiceDocumentId = $id AND DeliveryNoteNumber = $oldNumber;
+                    """;
+                updateLink.Parameters.AddWithValue("$newNumber", newNumber.Trim());
+                updateLink.Parameters.AddWithValue("$oldNumber", oldNumber);
+                updateLink.Parameters.AddWithValue("$id", document.Id);
+                if (updateLink.ExecuteNonQuery() != 1)
+                    throw new InvalidOperationException("Le bon de livraison n'est plus associé à cette facture.");
             }
         }
 
@@ -196,6 +270,60 @@ public sealed class CommercialDocumentRepository
         transaction.Commit();
     }
 
+    public void UpdateDraftDocumentNumber(int documentId, string suffix)
+    {
+        if (documentId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(documentId));
+        }
+        if (string.IsNullOrWhiteSpace(suffix)
+            || suffix.Length > 20
+            || !suffix.All(character => char.IsAsciiLetterOrDigit(character))
+            || !suffix.Any(char.IsAsciiDigit)
+            || !suffix.Any(char.IsAsciiLetter))
+        {
+            throw new ArgumentException("Le suffixe doit contenir des lettres et des chiffres uniquement.", nameof(suffix));
+        }
+
+        using var connection = _openConnection();
+        using var transaction = connection.BeginTransaction();
+        using var currentCommand = connection.CreateCommand();
+        currentCommand.Transaction = transaction;
+        currentCommand.CommandText = """
+            SELECT Number
+            FROM Documents
+            WHERE Id = $id AND IsValidated = 0;
+            """;
+        currentCommand.Parameters.AddWithValue("$id", documentId);
+        var currentNumber = currentCommand.ExecuteScalar()?.ToString();
+        if (string.IsNullOrEmpty(currentNumber))
+        {
+            throw new InvalidOperationException("Le document n'existe plus en brouillon.");
+        }
+
+        var separatorIndex = currentNumber.LastIndexOf('-');
+        if (separatorIndex < 0)
+        {
+            throw new InvalidOperationException("Le numéro de brouillon n'a pas le format attendu.");
+        }
+        var newNumber = $"{currentNumber[..(separatorIndex + 1)]}{suffix}";
+
+        using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = """
+            UPDATE Documents
+            SET Number = $number
+            WHERE Id = $id AND IsValidated = 0;
+            """;
+        update.Parameters.AddWithValue("$number", newNumber);
+        update.Parameters.AddWithValue("$id", documentId);
+        if (update.ExecuteNonQuery() != 1)
+        {
+            throw new InvalidOperationException("Le document n'existe plus en brouillon.");
+        }
+        transaction.Commit();
+    }
+
     public int AddDeliveryNotesToDraftInvoice(IReadOnlyCollection<int> deliveryNoteIds)
     {
         var ids = deliveryNoteIds.Distinct().ToList();
@@ -204,13 +332,17 @@ public sealed class CommercialDocumentRepository
             throw new ArgumentException("Sélectionnez au moins un bon de livraison valide.", nameof(deliveryNoteIds));
         }
 
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var transaction = connection.BeginTransaction();
         var deliveries = ids.Select(id => LoadDocument(connection, transaction, id)).ToList();
-        if (deliveries.Any(delivery =>
-                delivery.Type != CommercialDocumentType.DeliveryNote || !delivery.IsValidated))
+        if (deliveries.Any(delivery => delivery.Type != CommercialDocumentType.DeliveryNote))
         {
-            throw new InvalidOperationException("Seuls les bons de livraison validés peuvent être ajoutés à une facture.");
+            throw new InvalidOperationException("Seuls les bons de livraison peuvent être regroupés.");
+        }
+
+        foreach (var delivery in deliveries)
+        {
+            ValidateDocument(delivery);
         }
 
         if (deliveries.Select(delivery => delivery.Client.Code)
@@ -219,105 +351,125 @@ public sealed class CommercialDocumentRepository
             throw new InvalidOperationException("Tous les bons sélectionnés doivent appartenir au même client.");
         }
 
-        var invoice = GetOrCreateDraftInvoice(connection, transaction, deliveries[0]);
+        var invoice = CreateDraftInvoice(connection, transaction, deliveries[0].Client);
         foreach (var delivery in deliveries)
         {
-            AddDeliveryToInvoice(connection, transaction, invoice, delivery);
+            var displayedNumber = CommercialDocumentTitleFormatter.GetDraftDocumentNumber(delivery);
+            AddDeliveryToInvoice(connection, transaction, invoice, delivery, displayedNumber);
+            DeleteDeliveryNote(connection, transaction, delivery, displayedNumber);
         }
 
         transaction.Commit();
         return invoice.Id;
     }
 
-    public void UpdateDraftInvoiceSettings(
-        int invoiceId,
-        DateTime invoiceDate,
-        string paymentTerms,
-        decimal billingFeeHt,
-        decimal feeVatRate)
-    {
-        if (billingFeeHt < 0 || feeVatRate is < 0 or > 100)
-        {
-            throw new ArgumentOutOfRangeException(nameof(billingFeeHt), "Les frais et le taux de TVA doivent être positifs et valides.");
-        }
-
-        using var connection = Database.OpenConnection();
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            UPDATE Documents
-            SET DocumentDate = $date,
-                PaymentTerms = $paymentTerms,
-                BillingFeeHt = $billingFee,
-                FeeVatRate = $vatRate
-            WHERE Id = $id
-              AND DocumentType = 'Invoice'
-              AND IsValidated = 0;
-            """;
-        command.Parameters.AddWithValue("$date", invoiceDate.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
-        command.Parameters.AddWithValue("$paymentTerms", paymentTerms.Trim());
-        command.Parameters.AddWithValue("$billingFee", billingFeeHt);
-        command.Parameters.AddWithValue("$vatRate", feeVatRate);
-        command.Parameters.AddWithValue("$id", invoiceId);
-        if (command.ExecuteNonQuery() != 1)
-        {
-            throw new InvalidOperationException("La facture n'existe pas ou est déjà validée.");
-        }
-    }
-
     public string ValidateDocument(int documentId)
     {
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var transaction = connection.BeginTransaction();
         var document = LoadDocument(connection, transaction, documentId);
+        if (document.Type == CommercialDocumentType.Quote)
+        {
+            throw new InvalidOperationException("Un devis peut être accepté, mais ne peut pas être validé définitivement.");
+        }
         ValidateDocument(document);
         if (document.IsValidated)
         {
             throw new InvalidOperationException("Ce document est déjà validé et verrouillé.");
         }
 
+        var deliveryNumber = document.Type == CommercialDocumentType.DeliveryNote
+            ? CommercialDocumentTitleFormatter.GetDraftDocumentNumber(document) : null;
         FinalizeDocument(connection, transaction, document, isValidated: true);
         if (document.Type == CommercialDocumentType.DeliveryNote)
         {
-            AddDeliveryToDraftInvoice(connection, transaction, document);
+            var invoice = CreateDraftInvoice(connection, transaction, document.Client);
+            AddDeliveryToInvoice(connection, transaction, invoice, document, deliveryNumber!);
+            DeleteDeliveryNote(connection, transaction, document, deliveryNumber!);
         }
         transaction.Commit();
-        return document.Number;
+        return deliveryNumber ?? document.Number;
     }
 
-    public int GetNextInvoiceNumber(int year)
+    public void AcceptQuote(int documentId)
     {
-        using var connection = Database.OpenConnection();
-        return GetNextNumber(connection, null, CommercialDocumentType.Invoice, year);
-    }
-
-    public void SetNextInvoiceNumber(int year, int nextNumber)
-    {
-        if (nextNumber < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(nextNumber), "Le prochain numéro doit être supérieur à zéro.");
-        }
-
-        using var connection = Database.OpenConnection();
-        using var transaction = connection.BeginTransaction();
-        var highestUsedNumber = GetHighestUsedNumber(connection, transaction, CommercialDocumentType.Invoice, year);
-        if (nextNumber <= highestUsedNumber)
-        {
-            throw new InvalidOperationException(
-                $"Le prochain numéro doit être supérieur au dernier numéro déjà utilisé ({highestUsedNumber}).");
-        }
-
+        using var connection = _openConnection();
         using var command = connection.CreateCommand();
-        command.Transaction = transaction;
         command.CommandText = """
-            INSERT INTO DocumentSequences (DocumentType, CalendarYear, LastNumber)
-            VALUES ($type, $year, $lastNumber)
-            ON CONFLICT(DocumentType, CalendarYear)
-            DO UPDATE SET LastNumber = excluded.LastNumber;
+            UPDATE Documents
+            SET IsAccepted = 1
+            WHERE Id = $id AND DocumentType = 'Quote' AND IsValidated = 0;
             """;
-        command.Parameters.AddWithValue("$type", CommercialDocumentType.Invoice.ToString());
-        command.Parameters.AddWithValue("$year", year);
-        command.Parameters.AddWithValue("$lastNumber", nextNumber - 1);
-        command.ExecuteNonQuery();
+        command.Parameters.AddWithValue("$id", documentId);
+        if (command.ExecuteNonQuery() != 1)
+        {
+            throw new InvalidOperationException("Le devis n'existe plus ou n'est plus modifiable.");
+        }
+    }
+
+    public CommercialDocumentType ConvertQuote(int documentId, CommercialDocumentType targetType)
+    {
+        if (targetType is not (CommercialDocumentType.Invoice or CommercialDocumentType.DeliveryNote))
+        {
+            throw new ArgumentOutOfRangeException(nameof(targetType), "Un devis peut être transformé en facture ou en bon de livraison.");
+        }
+
+        using var connection = _openConnection();
+        using var transaction = connection.BeginTransaction();
+        var quote = LoadDocument(connection, transaction, documentId);
+        if (quote.Type != CommercialDocumentType.Quote || quote.IsValidated)
+        {
+            throw new InvalidOperationException("Seul un devis modifiable peut être transformé.");
+        }
+
+        using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = """
+            UPDATE Documents
+            SET DocumentType = $type,
+                Number = $number,
+                IsAccepted = 0
+            WHERE Id = $id AND DocumentType = 'Quote' AND IsValidated = 0;
+            """;
+        update.Parameters.AddWithValue("$type", targetType.ToString());
+        update.Parameters.AddWithValue("$number", $"BROUILLON-{GetPrefix(targetType)}-{quote.Id:D6}");
+        update.Parameters.AddWithValue("$id", documentId);
+        if (update.ExecuteNonQuery() != 1)
+        {
+            throw new InvalidOperationException("Le devis n'existe plus ou a déjà été transformé.");
+        }
+
+        transaction.Commit();
+        return targetType;
+    }
+
+    public void DeleteDocument(int documentId)
+    {
+        using var connection = _openConnection();
+        using var transaction = connection.BeginTransaction();
+        var document = LoadDocument(connection, transaction, documentId);
+        if (document.Type is not (CommercialDocumentType.Invoice or CommercialDocumentType.DeliveryNote or CommercialDocumentType.Quote))
+        {
+            throw new InvalidOperationException("Seules les factures, les bons de livraison et les devis peuvent être supprimés depuis cette liste.");
+        }
+
+        if (document.Type == CommercialDocumentType.DeliveryNote)
+        {
+            using var linkedDelivery = connection.CreateCommand();
+            linkedDelivery.Transaction = transaction;
+            linkedDelivery.CommandText = """
+                SELECT EXISTS (
+                    SELECT 1 FROM InvoiceDeliveryLinks WHERE DeliveryDocumentId = $id
+                );
+                """;
+            linkedDelivery.Parameters.AddWithValue("$id", documentId);
+            if (Convert.ToInt64(linkedDelivery.ExecuteScalar()) != 0)
+            {
+                throw new InvalidOperationException("Ce bon de livraison est lié à une facture. Supprimez d'abord la facture associée.");
+            }
+        }
+
+        DeleteDocumentRecord(connection, transaction, documentId);
         transaction.Commit();
     }
 
@@ -332,7 +484,11 @@ public sealed class CommercialDocumentRepository
             SELECT Id, DocumentType, Number, DocumentDate, ClientCode, ClientName,
                    ClientAddress, ClientPostalCode, ClientCity, ClientSiret,
                    ClientMobilePhone, ClientShowPrices, PaymentTerms, IsValidated,
-                   BillingFeeHt, FeeVatRate
+                   BillingFeeHt, FeeVatRate, IsAccepted,
+                   COALESCE((SELECT VatNumber FROM DocumentVatNumbers WHERE DocumentId = Documents.Id), ''),
+                   CASE WHEN DocumentType = 'Invoice' THEN COALESCE(InvoiceFromDeliveryNotes,
+                       EXISTS (SELECT 1 FROM InvoiceDeliveryLinks WHERE InvoiceDocumentId = Documents.Id))
+                       ELSE 0 END
             FROM Documents
             WHERE Id = $id;
             """;
@@ -358,7 +514,7 @@ public sealed class CommercialDocumentRepository
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            SELECT ArticleCode, Designation, Quantity, UnitPriceHt, VatRate
+            SELECT ArticleCode, FamilyCode, Designation, Quantity, UnitPriceHt, VatRate, DeliveryNoteNumber
             FROM DocumentLines
             WHERE DocumentId = $id
             ORDER BY Position;
@@ -370,10 +526,12 @@ public sealed class CommercialDocumentRepository
             document.Lines.Add(new CommercialDocumentLine
             {
                 ArticleCode = reader.GetString(0),
-                Designation = reader.GetString(1),
-                Quantity = Convert.ToDecimal(reader.GetValue(2)),
-                UnitPriceHt = Convert.ToDecimal(reader.GetValue(3)),
-                VatRate = Convert.ToDecimal(reader.GetValue(4))
+                FamilyCode = reader.GetString(1),
+                Designation = reader.GetString(2),
+                Quantity = reader.IsDBNull(3) ? null : Convert.ToDecimal(reader.GetValue(3)),
+                UnitPriceHt = reader.IsDBNull(4) ? null : Convert.ToDecimal(reader.GetValue(4)),
+                VatRate = reader.IsDBNull(5) ? null : Convert.ToDecimal(reader.GetValue(5)),
+                DeliveryNoteNumber = reader.GetString(6)
             });
         }
     }
@@ -391,11 +549,11 @@ public sealed class CommercialDocumentRepository
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            SELECT delivery.Number
+            SELECT COALESCE(NULLIF(link.DeliveryNoteNumber, ''), delivery.Number)
             FROM InvoiceDeliveryLinks link
-            JOIN Documents delivery ON delivery.Id = link.DeliveryDocumentId
+            LEFT JOIN Documents delivery ON delivery.Id = link.DeliveryDocumentId
             WHERE link.InvoiceDocumentId = $id
-            ORDER BY delivery.DocumentDate, delivery.Id;
+            ORDER BY COALESCE(delivery.DocumentDate, ''), link.DeliveryNoteNumber;
             """;
         command.Parameters.AddWithValue("$id", document.Id);
         using var reader = command.ExecuteReader();
@@ -417,11 +575,11 @@ public sealed class CommercialDocumentRepository
                 (DocumentType, Number, DocumentDate, ClientCode, ClientName,
                  ClientAddress, ClientPostalCode, ClientCity, ClientSiret,
                  ClientMobilePhone, ClientShowPrices, PaymentTerms, IsValidated,
-                 BillingFeeHt, FeeVatRate)
+                 BillingFeeHt, FeeVatRate, IsAccepted)
             VALUES
                 ($type, $number, $date, $clientCode, $clientName, $address,
                  $postalCode, $city, $siret, $mobilePhone, $showPrices,
-                 $paymentTerms, 0, $billingFee, $feeVatRate);
+                 $paymentTerms, 0, $billingFee, $feeVatRate, 0);
             """;
         command.Parameters.AddWithValue("$type", document.Type.ToString());
         command.Parameters.AddWithValue("$number", $"TEMP-{Guid.NewGuid():N}");
@@ -443,14 +601,38 @@ public sealed class CommercialDocumentRepository
         idCommand.Transaction = transaction;
         idCommand.CommandText = "SELECT last_insert_rowid();";
         document.Id = Convert.ToInt32(idCommand.ExecuteScalar());
-        document.Number = $"BROUILLON-{GetPrefix(document.Type)}-{document.Id:D6}";
+        document.Number = string.IsNullOrWhiteSpace(document.Number)
+            ? $"BROUILLON-{GetPrefix(document.Type)}-{document.Id:D6}"
+            : document.Number.Trim();
         using var numberCommand = connection.CreateCommand();
         numberCommand.Transaction = transaction;
         numberCommand.CommandText = "UPDATE Documents SET Number = $number WHERE Id = $id;";
         numberCommand.Parameters.AddWithValue("$number", document.Number);
         numberCommand.Parameters.AddWithValue("$id", document.Id);
         numberCommand.ExecuteNonQuery();
+        SaveDocumentVatNumber(connection, transaction, document.Id, document.Client.VatNumber);
         return document.Id;
+    }
+
+    private static void SaveDocumentVatNumber(
+        SqliteConnection connection, SqliteTransaction transaction, int documentId, string vatNumber)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        if (string.IsNullOrWhiteSpace(vatNumber))
+        {
+            command.CommandText = "DELETE FROM DocumentVatNumbers WHERE DocumentId = $id;";
+        }
+        else
+        {
+            command.CommandText = """
+                INSERT INTO DocumentVatNumbers (DocumentId, VatNumber) VALUES ($id, $vatNumber)
+                ON CONFLICT(DocumentId) DO UPDATE SET VatNumber = excluded.VatNumber;
+                """;
+            command.Parameters.AddWithValue("$vatNumber", vatNumber.Trim());
+        }
+        command.Parameters.AddWithValue("$id", documentId);
+        command.ExecuteNonQuery();
     }
 
     private static void InsertLines(
@@ -464,65 +646,61 @@ public sealed class CommercialDocumentRepository
         command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO DocumentLines
-                (DocumentId, Position, ArticleCode, Designation, Quantity, UnitPriceHt, VatRate)
+                (DocumentId, Position, ArticleCode, FamilyCode, Designation, Quantity, UnitPriceHt, VatRate, DeliveryNoteNumber)
             VALUES
-                ($documentId, $position, $articleCode, $designation, $quantity, $unitPrice, $vatRate);
+                ($documentId, $position, $articleCode, $familyCode, $designation, $quantity, $unitPrice, $vatRate, $deliveryNumber);
             """;
         command.Parameters.AddWithValue("$documentId", documentId);
         var positionParameter = command.Parameters.Add("$position", SqliteType.Integer);
         var codeParameter = command.Parameters.Add("$articleCode", SqliteType.Text);
+        var familyParameter = command.Parameters.Add("$familyCode", SqliteType.Text);
         var designationParameter = command.Parameters.Add("$designation", SqliteType.Text);
         var quantityParameter = command.Parameters.Add("$quantity", SqliteType.Real);
         var priceParameter = command.Parameters.Add("$unitPrice", SqliteType.Real);
         var vatParameter = command.Parameters.Add("$vatRate", SqliteType.Real);
+        var deliveryParameter = command.Parameters.Add("$deliveryNumber", SqliteType.Text);
 
         for (var position = 0; position < lines.Count; position++)
         {
             var line = lines[position];
             positionParameter.Value = startingPosition + position;
             codeParameter.Value = line.ArticleCode;
+            familyParameter.Value = line.FamilyCode;
             designationParameter.Value = line.Designation;
-            quantityParameter.Value = line.Quantity;
-            priceParameter.Value = line.UnitPriceHt;
-            vatParameter.Value = line.VatRate;
+            quantityParameter.Value = line.Quantity ?? (object)DBNull.Value;
+            priceParameter.Value = line.UnitPriceHt ?? (object)DBNull.Value;
+            vatParameter.Value = line.VatRate ?? (object)DBNull.Value;
+            deliveryParameter.Value = line.DeliveryNoteNumber;
             command.ExecuteNonQuery();
         }
     }
 
-    private static void AddDeliveryToDraftInvoice(
+    private static CommercialDocument CreateDraftInvoice(
         SqliteConnection connection,
         SqliteTransaction transaction,
-        CommercialDocument delivery)
+        Client client)
     {
-        var invoice = GetOrCreateDraftInvoice(connection, transaction, delivery);
-        AddDeliveryToInvoice(connection, transaction, invoice, delivery);
-    }
-
-    private static CommercialDocument GetOrCreateDraftInvoice(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CommercialDocument delivery)
-    {
-        using (var findCommand = connection.CreateCommand())
+        using (var findExisting = connection.CreateCommand())
         {
-            findCommand.Transaction = transaction;
-            findCommand.CommandText = """
-                SELECT Id
-                FROM Documents
-                WHERE DocumentType = 'Invoice'
-                  AND ClientCode = $clientCode COLLATE NOCASE
-                  AND IsValidated = 0
-                  AND EXISTS (
+            findExisting.Transaction = transaction;
+            findExisting.CommandText = """
+                SELECT invoice.Id
+                FROM Documents invoice
+                WHERE invoice.DocumentType = 'Invoice'
+                  AND invoice.IsValidated = 0
+                  AND invoice.ClientCode = $clientCode COLLATE NOCASE
+                  AND COALESCE(invoice.InvoiceFromDeliveryNotes, EXISTS (
                       SELECT 1
                       FROM InvoiceDeliveryLinks link
-                      WHERE link.InvoiceDocumentId = Documents.Id
-                  )
+                      WHERE link.InvoiceDocumentId = invoice.Id
+                  )) = 1
+                ORDER BY invoice.Id DESC
                 LIMIT 1;
                 """;
-            findCommand.Parameters.AddWithValue("$clientCode", delivery.Client.Code);
-            if (findCommand.ExecuteScalar() is long invoiceId)
+            findExisting.Parameters.AddWithValue("$clientCode", client.Code);
+            if (findExisting.ExecuteScalar() is long existingInvoiceId)
             {
-                return LoadDocument(connection, transaction, checked((int)invoiceId));
+                return LoadDocument(connection, transaction, checked((int)existingInvoiceId));
             }
         }
 
@@ -530,7 +708,7 @@ public sealed class CommercialDocumentRepository
         {
             Type = CommercialDocumentType.Invoice,
             Date = DateTime.Today,
-            Client = delivery.Client,
+            Client = client,
             IsValidated = false
         };
         InsertDocument(connection, transaction, invoice);
@@ -541,7 +719,8 @@ public sealed class CommercialDocumentRepository
         SqliteConnection connection,
         SqliteTransaction transaction,
         CommercialDocument invoice,
-        CommercialDocument delivery)
+        CommercialDocument delivery,
+        string deliveryNumber)
     {
         using (var existingLink = connection.CreateCommand())
         {
@@ -573,18 +752,81 @@ public sealed class CommercialDocumentRepository
                 """;
             positionCommand.Parameters.AddWithValue("$invoiceId", invoice.Id);
             var position = Convert.ToInt32(positionCommand.ExecuteScalar());
+            foreach (var line in delivery.Lines)
+            {
+                line.DeliveryNoteNumber = deliveryNumber;
+            }
             InsertLines(connection, transaction, invoice.Id, delivery.Lines, position);
         }
 
         using var linkCommand = connection.CreateCommand();
         linkCommand.Transaction = transaction;
         linkCommand.CommandText = """
-            INSERT INTO InvoiceDeliveryLinks (InvoiceDocumentId, DeliveryDocumentId)
-            VALUES ($invoiceId, $deliveryId);
+            INSERT INTO InvoiceDeliveryLinks
+                (InvoiceDocumentId, DeliveryDocumentId, DeliveryNoteNumber)
+            VALUES ($invoiceId, $deliveryId, $deliveryNumber);
             """;
         linkCommand.Parameters.AddWithValue("$invoiceId", invoice.Id);
         linkCommand.Parameters.AddWithValue("$deliveryId", delivery.Id);
+        linkCommand.Parameters.AddWithValue("$deliveryNumber", deliveryNumber);
         linkCommand.ExecuteNonQuery();
+    }
+
+    private static void DeleteDeliveryNote(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CommercialDocument delivery,
+        string deliveryNumber)
+    {
+        using (var preserveNumber = connection.CreateCommand())
+        {
+            preserveNumber.Transaction = transaction;
+            preserveNumber.CommandText = """
+                UPDATE InvoiceDeliveryLinks
+                SET DeliveryNoteNumber = $number
+                WHERE DeliveryDocumentId = $id;
+                """;
+            preserveNumber.Parameters.AddWithValue("$number", deliveryNumber);
+            preserveNumber.Parameters.AddWithValue("$id", delivery.Id);
+            if (preserveNumber.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException(
+                    $"Le bon de livraison {delivery.Number} n'est pas rattaché à sa facture brouillon.");
+            }
+        }
+
+        DeleteDocumentRecord(connection, transaction, delivery.Id);
+    }
+
+    private static void DeleteDocumentRecord(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        int documentId)
+    {
+        using (var authorize = connection.CreateCommand())
+        {
+            authorize.Transaction = transaction;
+            authorize.CommandText = "INSERT INTO DocumentDeletionRequests (DocumentId) VALUES ($id);";
+            authorize.Parameters.AddWithValue("$id", documentId);
+            authorize.ExecuteNonQuery();
+        }
+
+        using (var delete = connection.CreateCommand())
+        {
+            delete.Transaction = transaction;
+            delete.CommandText = "DELETE FROM Documents WHERE Id = $id;";
+            delete.Parameters.AddWithValue("$id", documentId);
+            if (delete.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException("Le document n'existe plus.");
+            }
+        }
+
+        using var revoke = connection.CreateCommand();
+        revoke.Transaction = transaction;
+        revoke.CommandText = "DELETE FROM DocumentDeletionRequests WHERE DocumentId = $id;";
+        revoke.Parameters.AddWithValue("$id", documentId);
+        revoke.ExecuteNonQuery();
     }
 
     private static void FinalizeDocument(
@@ -593,15 +835,41 @@ public sealed class CommercialDocumentRepository
         CommercialDocument document,
         bool isValidated)
     {
-        var number = AssignNextNumber(connection, transaction, document.Type, document.Date.Year);
+        var validationDate = DateTime.Today;
+        var number = document.Type == CommercialDocumentType.DeliveryNote
+            ? document.Number
+            : AssignNextNumber(connection, transaction, document.Type, validationDate.Year);
+        if (document.Type == CommercialDocumentType.Invoice)
+        {
+            var duplicateIds = new List<int>();
+            using (var duplicates = connection.CreateCommand())
+            {
+                duplicates.Transaction = transaction;
+                duplicates.CommandText = """
+                    SELECT Id FROM Documents
+                    WHERE DocumentType = 'Invoice' AND IsValidated = 1 AND Number = $number AND Id <> $id;
+                    """;
+                duplicates.Parameters.AddWithValue("$number", number);
+                duplicates.Parameters.AddWithValue("$id", document.Id);
+                using var reader = duplicates.ExecuteReader();
+                while (reader.Read())
+                    duplicateIds.Add(reader.GetInt32(0));
+            }
+
+            foreach (var duplicateId in duplicateIds)
+                DeleteDocumentRecord(connection, transaction, duplicateId);
+        }
+
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
             UPDATE Documents
-            SET Number = $number, IsValidated = $isValidated
+            SET Number = $number, DocumentDate = $date, IsValidated = $isValidated
             WHERE Id = $id AND IsValidated = 0;
             """;
         command.Parameters.AddWithValue("$number", number);
+        command.Parameters.AddWithValue("$date",
+            validationDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("$isValidated", isValidated ? 1 : 0);
         command.Parameters.AddWithValue("$id", document.Id);
         if (command.ExecuteNonQuery() != 1)
@@ -610,6 +878,7 @@ public sealed class CommercialDocumentRepository
         }
 
         document.Number = number;
+        document.Date = validationDate;
         document.IsValidated = isValidated;
     }
 
@@ -619,6 +888,23 @@ public sealed class CommercialDocumentRepository
         CommercialDocumentType type,
         int year)
     {
+        if (type == CommercialDocumentType.Invoice)
+        {
+            var nextInvoiceNumber = GetNextInvoiceNumber(connection, transaction);
+            using var invoiceSequence = connection.CreateCommand();
+            invoiceSequence.Transaction = transaction;
+            invoiceSequence.CommandText = """
+                INSERT INTO DocumentSequences (DocumentType, CalendarYear, LastNumber)
+                VALUES ($type, -1, $lastNumber)
+                ON CONFLICT(DocumentType, CalendarYear)
+                DO UPDATE SET LastNumber = excluded.LastNumber;
+                """;
+            invoiceSequence.Parameters.AddWithValue("$type", type.ToString());
+            invoiceSequence.Parameters.AddWithValue("$lastNumber", nextInvoiceNumber);
+            invoiceSequence.ExecuteNonQuery();
+            return $"{GetPrefix(type)}-{nextInvoiceNumber:D5}";
+        }
+
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
@@ -632,6 +918,14 @@ public sealed class CommercialDocumentRepository
         command.ExecuteNonQuery();
         var next = GetHighestSequenceNumber(connection, transaction, type, year);
         return $"{GetPrefix(type)}-{year}-{next:D5}";
+    }
+
+    private static int GetNextInvoiceNumber(
+        SqliteConnection connection,
+        SqliteTransaction? transaction)
+    {
+        return Math.Max(FirstInvoiceNumber - 1,
+            GetHighestSequenceNumber(connection, transaction, CommercialDocumentType.Invoice, -1)) + 1;
     }
 
     private static int GetNextNumber(
@@ -702,13 +996,16 @@ public sealed class CommercialDocumentRepository
                 PostalCode = reader.GetString(7),
                 City = reader.GetString(8),
                 Siret = reader.GetString(9),
+                VatNumber = reader.GetString(17),
                 MobilePhone = reader.GetString(10),
                 ShowPrices = reader.GetInt64(11) != 0
             },
             PaymentTerms = reader.GetString(12),
             IsValidated = reader.GetInt64(13) != 0,
             BillingFeeHt = Convert.ToDecimal(reader.GetValue(14)),
-            FeeVatRate = Convert.ToDecimal(reader.GetValue(15))
+            FeeVatRate = Convert.ToDecimal(reader.GetValue(15)),
+            IsAccepted = reader.GetInt64(16) != 0,
+            IsInvoiceFromDeliveryNotes = reader.GetInt64(18) != 0
         };
     }
 
@@ -730,11 +1027,13 @@ public sealed class CommercialDocumentRepository
         }
         if (list.Any(line =>
                 string.IsNullOrWhiteSpace(line.Designation)
-                || line.Quantity <= 0
-                || line.UnitPriceHt < 0
-                || line.VatRate is < 0 or > 100))
+                || line.Quantity is 0
+                || line.UnitPriceHt is < 0
+                || line.VatRate is < 0 or > 100
+                || line.Quantity is decimal quantity
+                    && quantity != decimal.Round(quantity, 3, MidpointRounding.ToZero)))
         {
-            throw new ArgumentException("Les lignes doivent avoir une désignation, une quantité positive et des montants valides.", nameof(lines));
+            throw new ArgumentException("Les lignes doivent avoir une désignation et, si elles sont renseignées, des quantités, montants et taux de TVA valides.", nameof(lines));
         }
     }
 

@@ -5,9 +5,13 @@ namespace GestionMsDos.Data;
 
 public sealed class VatRateRepository
 {
+    private readonly Func<SqliteConnection> _openConnection;
+    public VatRateRepository() : this(Database.OpenConnection) { }
+    internal VatRateRepository(Func<SqliteConnection> openConnection) => _openConnection = openConnection;
+
     public List<VatRateSetting> GetAll()
     {
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT Slot, Rate, AccountingAccount
@@ -46,7 +50,7 @@ public sealed class VatRateRepository
             throw new ArgumentException("Renseignez les quatre taux entre 0 et 100 % et leur compte comptable.", nameof(settings));
         }
 
-        using var connection = Database.OpenConnection();
+        using var connection = _openConnection();
         using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
