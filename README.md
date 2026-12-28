@@ -4,6 +4,9 @@ MARTIN GESCOM est une application Windows locale de gestion commerciale, pensée
 
 ## Fonctionnalités
 
+La version 2.0.1 contient un bouton temporaire `[TEST] HELLO WORLD` sur l'écran d'accueil pour vérifier
+le mécanisme de mise à jour automatique.
+
 ### Fichiers clients et articles
 
 - Création, modification, suppression et recherche des clients.

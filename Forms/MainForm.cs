@@ -88,6 +88,7 @@ public sealed class MainForm : FullscreenForm
         AddMenuButton(menu, "[SAUVEGARDER] DONNÉES", BackupData);
         AddMenuButton(menu, "[IMPORTER] SAUVEGARDE", ImportBackup);
         AddMenuButton(menu, "[MAJ] RECHERCHER MISE À JOUR", CheckForUpdateManually);
+        AddMenuButton(menu, "[TEST] HELLO WORLD", ShowHelloWorld);
         AddMenuButton(menu, "[ESC] QUITTER", Close);
 
         var welcome = new Label
@@ -342,6 +343,15 @@ public sealed class MainForm : FullscreenForm
     private async void CheckForUpdateManually()
     {
         await CheckForUpdateAsync(silent: false);
+    }
+
+    private void ShowHelloWorld()
+    {
+        MessageBox.Show(this,
+            "Hello World !\n\nLa mise à jour automatique fonctionne.",
+            "Test de mise à jour",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
     }
 
     private async Task CheckForUpdateAsync(bool silent)
