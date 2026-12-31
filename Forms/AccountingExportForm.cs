@@ -111,8 +111,8 @@ public sealed class AccountingExportForm : Form
             var result = _service.Export(ids, drive.RootDirectory.FullName);
             MessageBox.Show(this,
                 $"{result.DocumentCount} document(s), {result.EntryCount} écriture(s).\n\n" +
-                $"Dossier : {result.Directory}\nFichiers Oxygène : ECRIT.CSV + " +
-                "CARACTERISTIQUES_COMPTES.CSV (NUMCP;LIBCP)\n\n" +
+                $"Dossier : {result.Directory}\nFichiers Oxygène : FEC.CSV + ECRIT.CSV + " +
+                "COMPT.CSV\n\n" +
                 "Branchez la clé sur le PC compta.",
                 "Export réussi", MessageBoxButtons.OK, MessageBoxIcon.Information);
             RefreshSummary();

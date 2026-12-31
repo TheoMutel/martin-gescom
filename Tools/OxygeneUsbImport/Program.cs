@@ -8,6 +8,19 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 2 && string.Equals(args[0], "--convert-only", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                Console.WriteLine(OxygeneTransfer.GetFecPath(args[1]));
+                return 0;
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine(exception.Message);
+                return 1;
+            }
+        }
         if (args.Length > 0 && string.Equals(args[0], "--once", StringComparison.OrdinalIgnoreCase))
         {
             return RunOnce(args);
@@ -28,8 +41,8 @@ internal static class Program
 
         try
         {
-            var csv = OxygeneTransfer.GetCsvPath(args[1]);
-            OxygeneAutomation.Import(csv, args[2]);
+            var fec = OxygeneTransfer.GetFecPath(args[1]);
+            OxygeneAutomation.Import(fec, args[2]);
             OxygeneTransfer.MarkProcessed(args[1]);
             return 0;
         }

@@ -7,7 +7,6 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Automation;
-using Forms = System.Windows.Forms;
 
 namespace OxygeneUsbImport;
 
@@ -18,12 +17,14 @@ internal static class OxygeneAutomation
     private const string ImportDialogFileFieldId = "4100";
     private const string ImportDialogFormatId = "4123";
     private const string ImportDialogHeaderModeId = "4126";
-    private const string ImportDialogExecuteId = "4132";
     private const string ImportListButtonId = "4103";
+    private const int FecFormatRowOffset = 78;
 
     private const uint LeftButtonDown = 0x0002;
     private const uint LeftButtonUp = 0x0004;
     private const uint SetTextMessage = 0x000C;
+    private const uint ButtonClickMessage = 0x00F5;
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr window);
@@ -37,6 +38,28 @@ internal static class OxygeneAutomation
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SendMessage(
         IntPtr window, uint message, IntPtr parameter, string text);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendButtonMessage(
+        IntPtr window, uint message, IntPtr wParameter, IntPtr lParameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(
+        IntPtr window, EnumWindowsProc callback, IntPtr parameter);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(
+        IntPtr window, System.Text.StringBuilder text, int maximumCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(
+        IntPtr window, System.Text.StringBuilder name, int maximumCount);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowEnabled(IntPtr window);
 
     public static string? TryFindRunningExecutable()
     {
@@ -53,10 +76,10 @@ internal static class OxygeneAutomation
         }
     }
 
-    public static void Import(string csvPath, string? executablePath)
+    public static void Import(string fecPath, string? executablePath)
     {
-        if (!File.Exists(csvPath))
-            throw new FileNotFoundException("ECRIT.CSV est introuvable.", csvPath);
+        if (!File.Exists(fecPath))
+            throw new FileNotFoundException("FEC.CSV est introuvable.", fecPath);
 
         var process = FindRunningProcess();
         if (process is null)
@@ -72,18 +95,16 @@ internal static class OxygeneAutomation
         SetForegroundWindow(new IntPtr(root.Current.NativeWindowHandle));
         EnsureImportView(root);
 
-        var fileField = FindFileField(root);
-        if (fileField is null)
-        {
-            SelectOxygeneFormat(root);
-            var importButton = FindImportButton(root);
-            Click(importButton);
-            fileField = WaitForElement(() => FindFileField(root),
-                TimeSpan.FromSeconds(15), "Le dialogue d'import d'Oxygène ne s'est pas ouvert.");
-        }
+        var currentFileField = FindFileField(root);
+        if (currentFileField is not null)
+            CloseImportDialog(currentFileField);
 
-        ValidateImportFormat(root);
-        SetValue(fileField, Path.GetFullPath(csvPath));
+        SelectFecFormat(root);
+        var fileField = WaitForElement(() => FindFileField(root),
+            TimeSpan.FromSeconds(15), "Le dialogue d'import d'Oxygène ne s'est pas ouvert.");
+
+        ValidateFecFormat(root);
+        SetValue(fileField, Path.GetFullPath(fecPath));
         TriggerImport(root, fileField);
         WaitForImportToFinish(root, TimeSpan.FromMinutes(2));
     }
@@ -115,7 +136,26 @@ internal static class OxygeneAutomation
             "Le bouton Importer d'Oxygène est introuvable dans l'écran « Importation de données ».");
     }
 
-    private static void SelectOxygeneFormat(AutomationElement root)
+    private static void SelectFecFormat(AutomationElement root)
+    {
+        SelectAllFormats(root);
+        var grid = FindFormatGrid(root);
+        var bounds = grid.Current.BoundingRectangle;
+        var x = checked((int)(bounds.Left + 220));
+        ClickAt(x, checked((int)(bounds.Top + FecFormatRowOffset)));
+        Thread.Sleep(150);
+        Click(FindImportButton(root));
+        var fileField = WaitForElement(() => FindFileField(root), TimeSpan.FromSeconds(5),
+            "Le dialogue « Import écritures format FEC » ne s'est pas ouvert.");
+        if (!ConfigureFecFormat(fileField))
+        {
+            CloseImportDialog(fileField);
+            throw new InvalidOperationException(
+                "La ligne sélectionnée n'est pas « Import écritures format FEC ». Vérifiez qu'Oxygène affiche tous les formats.");
+        }
+    }
+
+    private static AutomationElement FindFormatGrid(AutomationElement root)
     {
         var grid = root.FindAll(TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.AutomationIdProperty, "4098"))
@@ -128,15 +168,25 @@ internal static class OxygeneAutomation
         if (grid is null)
             throw new InvalidOperationException(
                 "La liste des formats d'import Oxygène est introuvable.");
+        return grid;
+    }
 
-        var bounds = grid.Current.BoundingRectangle;
-        var x = checked((int)(bounds.Left + 220));
-        var y = checked((int)(bounds.Top + 30));
-        if (!SetCursorPos(x, y))
-            throw new InvalidOperationException("Impossible de sélectionner le format Oxygène.");
-        mouse_event(LeftButtonDown, 0, 0, 0, UIntPtr.Zero);
-        mouse_event(LeftButtonUp, 0, 0, 0, UIntPtr.Zero);
-        Thread.Sleep(200);
+    private static void SelectAllFormats(AutomationElement root)
+    {
+        var filter = root.FindAll(TreeScope.Descendants,
+                new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                    new PropertyCondition(AutomationElement.AutomationIdProperty, "4097")))
+            .Cast<AutomationElement>()
+            .FirstOrDefault(element => !element.Current.IsOffscreen
+                && element.Current.BoundingRectangle.Width > 500);
+        if (filter is null)
+            return;
+        if (filter.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern))
+        {
+            ((ValuePattern)pattern).SetValue("Tous les formats");
+            Thread.Sleep(250);
+        }
     }
 
     private static AutomationElement? FindVisibleElementById(AutomationElement root, string automationId)
@@ -151,12 +201,23 @@ internal static class OxygeneAutomation
 
     private static AutomationElement? FindFileField(AutomationElement root)
     {
-        return root.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.AutomationIdProperty, ImportDialogFileFieldId))
+        var fields = root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit))
             .Cast<AutomationElement>()
-            .Where(element => element.Current.ControlType == ControlType.Edit
-                && !element.Current.IsOffscreen && element.Current.BoundingRectangle.Width > 0)
-            .OrderByDescending(element => element.Current.BoundingRectangle.Width)
+            .Where(element => !element.Current.IsOffscreen
+                && element.Current.BoundingRectangle.Width > 250
+                && GetParentWindow(element).Current.Name.Equals(
+                    ImportViewName, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        return fields
+            .OrderByDescending(element =>
+            {
+                var value = ReadValue(element) ?? string.Empty;
+                return value.Contains(".csv", StringComparison.OrdinalIgnoreCase) ? 2
+                    : element.Current.AutomationId is ImportDialogFileFieldId or "4099" ? 1
+                    : 0;
+            })
+            .ThenByDescending(element => element.Current.BoundingRectangle.Width)
             .FirstOrDefault();
     }
 
@@ -170,14 +231,14 @@ internal static class OxygeneAutomation
         {
             var handle = new IntPtr(element.Current.NativeWindowHandle);
             if (handle == IntPtr.Zero || SendMessage(handle, SetTextMessage, IntPtr.Zero, value) == IntPtr.Zero)
-                throw new InvalidOperationException("Le champ du fichier ECRIT.CSV n'est pas modifiable dans Oxygène.");
+                throw new InvalidOperationException(                "Le champ du fichier FEC.CSV n'est pas modifiable dans Oxygène.");
         }
 
         Thread.Sleep(250);
         var actual = ReadValue(element);
         if (!string.Equals(actual, value, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException(
-                $"Oxygène n'a pas accepté le chemin du fichier ECRIT.CSV (valeur affichée : « {actual} »).");
+                $"Oxygène n'a pas accepté le chemin du fichier FEC.CSV (valeur affichée : « {actual} »).");
     }
 
     private static void TriggerImport(AutomationElement root, AutomationElement fileField)
@@ -192,22 +253,31 @@ internal static class OxygeneAutomation
                 var name = element.Current.Name;
                 return name.Contains("Exécut", StringComparison.OrdinalIgnoreCase)
                     || name.Contains("Import", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("Valider", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("OK", StringComparison.OrdinalIgnoreCase);
             });
         if (execute is null)
-            execute = FindVisibleElementById(root, ImportDialogExecuteId);
-        if (execute is not null)
+            execute = dialog.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))
+                .Cast<AutomationElement>()
+                .FirstOrDefault(element =>
+                    element.Current.Name.Equals("Valider", StringComparison.OrdinalIgnoreCase));
+        if (execute is not null && execute.Current.ControlType == ControlType.Button)
         {
             Click(execute);
             return;
         }
 
-        Click(fileField);
-        Thread.Sleep(150);
-        Forms.SendKeys.SendWait("{ENTER}");
-        Thread.Sleep(300);
-        if (FindFileField(root) is not null)
-            Forms.SendKeys.SendWait("{ENTER}");
+        var dialogHandle = new IntPtr(dialog.Current.NativeWindowHandle);
+        if (ClickNativeButton(dialogHandle, "Valider", allowLastVisibleButton: false))
+            return;
+
+        var dialogBounds = dialog.Current.BoundingRectangle;
+        if (dialogBounds.IsEmpty)
+            throw new InvalidOperationException("Le dialogue FEC d'Oxygène n'est pas visible.");
+        ClickAt(
+            checked((int)(dialogBounds.Left + dialogBounds.Width * 0.92)),
+            checked((int)(dialogBounds.Top + dialogBounds.Height * 0.76)));
     }
 
     private static AutomationElement GetParentWindow(AutomationElement element)
@@ -223,18 +293,62 @@ internal static class OxygeneAutomation
         return element;
     }
 
-    private static void ValidateImportFormat(AutomationElement root)
+    private static void ValidateFecFormat(AutomationElement root)
     {
-        var format = ReadValue(FindVisibleElementById(root, ImportDialogFormatId))?.Trim();
-        if (!string.IsNullOrWhiteSpace(format)
-            && !format.Contains("CSV", StringComparison.OrdinalIgnoreCase))
+        var fileField = FindFileField(root);
+        if (!ConfigureFecFormat(fileField))
             throw new InvalidOperationException(
-                "Le format actif dans Oxygène n'est pas CSV. Sélectionnez une fois le format ECRIT CSV puis relancez.");
-        var headerMode = ReadValue(FindVisibleElementById(root, ImportDialogHeaderModeId));
-        if (!string.IsNullOrWhiteSpace(headerMode)
-            && !headerMode.Contains("codes", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException(
-                "Le format Oxygène sélectionné n'utilise pas la ligne d'entête CODSOC...NUMCP2.");
+                $"Le format actif dans Oxygène n'est pas FEC (détecté : « {GetImportFormat(fileField)} »).");
+    }
+
+    private static string GetImportFormat(AutomationElement? fileField)
+    {
+        if (fileField is null)
+            return string.Empty;
+        var values = GetParentWindow(fileField).FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit))
+            .Cast<AutomationElement>()
+            .Select(ReadValue)
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value!.Trim())
+            .ToList();
+        return values.FirstOrDefault(value =>
+                   value.Contains("FEC", StringComparison.OrdinalIgnoreCase))
+            ?? values.FirstOrDefault(value =>
+                value.Contains("OXY", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("CSV", StringComparison.OrdinalIgnoreCase))
+            ?? string.Empty;
+    }
+
+    private static bool IsFecFormatName(string value) =>
+        value.Contains("FEC", StringComparison.OrdinalIgnoreCase)
+        || value.Contains("PIPE", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ConfigureFecFormat(AutomationElement? fileField)
+    {
+        if (fileField is null)
+            return false;
+        var formatField = GetParentWindow(fileField).FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.AutomationIdProperty, ImportDialogFormatId))
+            .Cast<AutomationElement>()
+            .FirstOrDefault(element => !element.Current.IsOffscreen);
+        var format = ReadValue(formatField)?.Trim() ?? string.Empty;
+        if (IsFecFormatName(format))
+            return true;
+        if (!format.Equals("EXCEL1", StringComparison.OrdinalIgnoreCase)
+            || formatField is null
+            || !formatField.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern))
+            return false;
+        try
+        {
+            ((ValuePattern)pattern).SetValue("PIPE");
+            Thread.Sleep(250);
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+        return ReadValue(formatField)?.Trim().Equals("PIPE", StringComparison.OrdinalIgnoreCase) == true;
     }
 
     private static string? ReadValue(AutomationElement? element)
@@ -265,11 +379,138 @@ internal static class OxygeneAutomation
         mouse_event(LeftButtonUp, 0, 0, 0, UIntPtr.Zero);
     }
 
+    private static void ClickAt(int x, int y)
+    {
+        if (!SetCursorPos(x, y))
+            throw new InvalidOperationException("Impossible de déplacer le pointeur dans Oxygène.");
+        mouse_event(LeftButtonDown, 0, 0, 0, UIntPtr.Zero);
+        mouse_event(LeftButtonUp, 0, 0, 0, UIntPtr.Zero);
+    }
+
+    private static void CloseImportDialog(AutomationElement fileField)
+    {
+        var dialog = GetParentWindow(fileField);
+        var close = dialog.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))
+            .Cast<AutomationElement>()
+            .FirstOrDefault(button =>
+            {
+                var name = button.Current.Name.Trim();
+                return name.Equals("Annuler", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Fermer", StringComparison.OrdinalIgnoreCase);
+            });
+        if (close is not null)
+        {
+            Click(close);
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+            while (DateTime.UtcNow < deadline && FindFileField(dialog) is not null)
+                Thread.Sleep(100);
+        }
+    }
+
     private static void WaitForImportToFinish(AutomationElement root, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
+        var observedImportDialog = false;
+        DateTime? closedAt = null;
+        DateTime? validatedReportAt = null;
         while (DateTime.UtcNow < deadline)
         {
+            var reportVisible = false;
+            var blockingModalVisible = false;
+            foreach (var modal in FindOxygeneModalWindows(root))
+            {
+                var message = modal.FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))
+                    .Cast<AutomationElement>()
+                    .Select(element => element.Current.Name)
+                    .Where(text => !string.IsNullOrWhiteSpace(text))
+                    .DefaultIfEmpty(modal.Current.Name)
+                    .Aggregate((left, right) => left + " " + right);
+
+                var isFailure = message.Contains("structure", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("incohérent", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("erreur", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("impossible", StringComparison.OrdinalIgnoreCase);
+                var isSuccess = message.Contains("import terminé", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("import réussi", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("importation terminée", StringComparison.OrdinalIgnoreCase);
+                var isWarning = message.Contains("quantité", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("renseignée", StringComparison.OrdinalIgnoreCase);
+                var isConfirmation = message.Contains("confirmez-vous", StringComparison.OrdinalIgnoreCase);
+                var isReport = message.Contains("compte-rendu", StringComparison.OrdinalIgnoreCase)
+                    || modal.Current.Name.Contains("compte-rendu", StringComparison.OrdinalIgnoreCase)
+                    || modal.Current.Name.Contains("Visualisation", StringComparison.OrdinalIgnoreCase);
+
+                if (isFailure)
+                {
+                    ClickModalConfirmation(modal);
+                    throw new InvalidOperationException($"Oxygène a refusé l'import : {message.Trim()}");
+                }
+                if (isSuccess)
+                {
+                    ClickModalConfirmation(modal);
+                    return;
+                }
+                if (isWarning)
+                {
+                    blockingModalVisible = true;
+                    ClickModalConfirmation(modal);
+                    if (validatedReportAt is not null)
+                        validatedReportAt = DateTime.UtcNow;
+                    Thread.Sleep(250);
+                    break;
+                }
+                if (isConfirmation)
+                {
+                    blockingModalVisible = true;
+                    ClickModalConfirmation(modal);
+                    if (validatedReportAt is not null)
+                        validatedReportAt = DateTime.UtcNow;
+                    Thread.Sleep(250);
+                    break;
+                }
+                if (isReport)
+                {
+                    reportVisible = true;
+                    var validate = modal.FindAll(TreeScope.Descendants,
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))
+                        .Cast<AutomationElement>()
+                        .FirstOrDefault(button =>
+                            button.Current.Name.Contains("Valider", StringComparison.OrdinalIgnoreCase));
+                    if (validate is not null)
+                    {
+                        Click(validate);
+                        validatedReportAt = validatedReportAt ?? DateTime.UtcNow;
+                        Thread.Sleep(250);
+                        break;
+                    }
+                    var nativeHandle = new IntPtr(modal.Current.NativeWindowHandle);
+                    if (ClickNativeButton(nativeHandle, "Valider", allowLastVisibleButton: false))
+                    {
+                        validatedReportAt = validatedReportAt ?? DateTime.UtcNow;
+                        Thread.Sleep(250);
+                        break;
+                    }
+                    var bounds = modal.Current.BoundingRectangle;
+                    if (!bounds.IsEmpty)
+                    {
+                        ClickAt(
+                            checked((int)(bounds.Left + bounds.Width * 0.62)),
+                            checked((int)(bounds.Bottom - 30)));
+                        validatedReportAt = validatedReportAt ?? DateTime.UtcNow;
+                        Thread.Sleep(250);
+                        break;
+                    }
+                }
+            }
+
+            if (validatedReportAt is not null
+                && !reportVisible
+                && !blockingModalVisible
+                && DateTime.UtcNow - validatedReportAt.Value >= TimeSpan.FromSeconds(2))
+                return;
+
             var missingFileDialog = root.FindAll(TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window))
                 .Cast<AutomationElement>()
@@ -302,28 +543,87 @@ internal static class OxygeneAutomation
                     continue;
                 }
             }
-            var dialog = root.FindAll(TreeScope.Descendants, new PropertyCondition(
-                    AutomationElement.NameProperty, "Erreur d'import Oxygène"))
-                .Cast<AutomationElement>()
-                .FirstOrDefault(element => !element.Current.IsOffscreen);
-            if (dialog is not null)
+
+            var fileField = FindFileField(root);
+            if (fileField is not null)
             {
-                var errorText = dialog.FindAll(TreeScope.Descendants,
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))
-                    .Cast<AutomationElement>()
-                    .Select(element => element.Current.Name)
-                    .FirstOrDefault(text => text.Length > 0);
-                throw new InvalidOperationException(
-                    string.IsNullOrWhiteSpace(errorText)
-                        ? "Oxygène affiche une erreur pendant l'import. Corrigez-la avant de relancer."
-                        : $"Oxygène affiche une erreur pendant l'import : {errorText}");
+                observedImportDialog = true;
+                closedAt = null;
             }
-            if (FindFileField(root) is null)
+            else if (observedImportDialog)
+            {
+                closedAt ??= DateTime.UtcNow;
+            }
+
+            if (validatedReportAt is null
+                && closedAt is not null
+                && DateTime.UtcNow - closedAt.Value >= TimeSpan.FromSeconds(2))
                 return;
             Thread.Sleep(150);
         }
         throw new TimeoutException(
             "Oxygène n'a pas terminé ou affiche encore une boîte de dialogue. Vérifiez son écran avant de relancer.");
+    }
+
+    private static bool ClickNativeButton(IntPtr parent, string text, bool allowLastVisibleButton = true)
+    {
+        if (parent == IntPtr.Zero)
+            return false;
+        IntPtr found = IntPtr.Zero;
+        var buttons = new List<IntPtr>();
+        EnumChildWindows(parent, (window, _) =>
+        {
+            var builder = new System.Text.StringBuilder(256);
+            GetWindowText(window, builder, builder.Capacity);
+            var className = new System.Text.StringBuilder(256);
+            GetClassName(window, className, className.Capacity);
+            if (className.ToString().Contains("BUTTON", StringComparison.OrdinalIgnoreCase)
+                && IsWindowVisible(window) && IsWindowEnabled(window))
+                buttons.Add(window);
+            if (builder.ToString().Equals(text, StringComparison.OrdinalIgnoreCase))
+                found = window;
+            return found == IntPtr.Zero;
+        }, IntPtr.Zero);
+        if (found == IntPtr.Zero && allowLastVisibleButton)
+            found = buttons.LastOrDefault();
+        if (found == IntPtr.Zero)
+            return false;
+        SendButtonMessage(found, ButtonClickMessage, IntPtr.Zero, IntPtr.Zero);
+        return true;
+    }
+
+    private static IEnumerable<AutomationElement> FindOxygeneModalWindows(AutomationElement root)
+    {
+        var processId = root.Current.ProcessId;
+        var descendants = root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window))
+            .Cast<AutomationElement>()
+            .Where(element => !element.Current.IsOffscreen);
+        var topLevel = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition)
+            .Cast<AutomationElement>()
+            .Where(element => element.Current.ProcessId == processId
+                && element != root
+                && !element.Current.IsOffscreen);
+        return descendants.Concat(topLevel).DistinctBy(element =>
+            string.Join(':', element.GetRuntimeId())).ToList();
+    }
+
+    private static void ClickModalConfirmation(AutomationElement modal)
+    {
+        var confirmation = modal.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))
+            .Cast<AutomationElement>()
+            .FirstOrDefault(button =>
+            {
+                var name = button.Current.Name.Trim();
+                return name.Equals("OK", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Ok", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Oui", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Valider", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Continuer", StringComparison.OrdinalIgnoreCase);
+            });
+        if (confirmation is not null)
+            Click(confirmation);
     }
 
     private static AutomationElement WaitForRootWindow()
@@ -368,6 +668,8 @@ internal static class OxygeneAutomation
                 return element;
             Thread.Sleep(150);
         }
+        if (string.IsNullOrEmpty(error))
+            return null!;
         throw new TimeoutException(error);
     }
 }

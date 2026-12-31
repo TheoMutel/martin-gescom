@@ -33,4 +33,6 @@ public sealed class AccountingEntry
     public decimal Debit { get; init; }
     public decimal Credit { get; init; }
     public bool IsThirdParty { get; init; }
+    public int InternalPiece { get; init; }
+    public DateTime? DueDate { get; init; }
 }
