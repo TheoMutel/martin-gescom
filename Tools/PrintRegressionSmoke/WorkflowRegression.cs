@@ -716,6 +716,8 @@ internal static class WorkflowRegression
         var service = new AccountingExportService();
         Check(AccountingExportService.ClientAccount(" CAMBUS*L ") == "411CAMBUS*L",
             "Le caractère spécial du code client doit être conservé dans le compte Oxygène.");
+        Check(AccountingExportService.ClientAccount("411CAMBUS*L") == "411CAMBUS*L",
+            "Un code client déjà comptable ne doit pas recevoir un second préfixe 411.");
         document.Lines[1].FamilyCode = "RETOUR";
         foreach (var type in new[] { CommercialDocumentType.Invoice, CommercialDocumentType.CreditNote })
         {
@@ -768,19 +770,37 @@ internal static class WorkflowRegression
             Check(csvClient[2] == "VE" && csvClient[3] == "EUR" && csvClient[7] == "20260401"
                 && csvClient[8] == piece && csvClient[10] == (type == CommercialDocumentType.Invoice ? "289,64" : "0,00")
                 && csvClient[11] == (type == CommercialDocumentType.Invoice ? "0,00" : "289,64")
-                && csvClient[17] == "20260401" && csvClient[18] == "289,64",
+                && csvClient[13] == "113" && csvClient[17] == "20260531" && csvClient[18] == "289,64",
                 $"La ligne tiers ECRIT.CSV est incorrecte pour {type}.");
+            Check(csvRows.All(row => row[13] == "113"),
+                "Toutes les écritures d'une facture doivent partager le même NIPIE.");
             Check(csvRows.Any(row => row[4] == "707000")
                 && csvRows.Any(row => row[4] == "445710"),
                 "Les comptes de vente et TVA configurés dans l'application doivent être exportés tels quels.");
             Check(sampleEntries.Count == 3 && csvRows.Count == sampleEntries.Count,
                 $"ECRIT.CSV doit contenir toutes les écritures pour {type}.");
         }
+        sample.Type = CommercialDocumentType.Invoice;
+        sample.Number = "FA-22720";
+        var fecLines = AccountingExportService.FormatFec(
+                service.BuildEntries(sample, sampleAccounts, vats))
+            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        var fecRows = fecLines.Skip(1).Select(line => line.Split('|')).ToList();
+        Check(fecLines[0].Split('|').Length == 18
+            && fecRows.All(row => row.Length == 18)
+            && fecRows.All(row => row[0] == "VE" && row[2] == "113" && row[3] == "20260401")
+            && fecRows.Single(row => row[4] == "707000")[12] == "241.37",
+            "Le FEC doit contenir 18 colonnes, le journal VE et les comptes configurés.");
         var accountLines = AccountingExportService.FormatAccountCharacteristics([sample])
             .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
-        Check(accountLines[0] == "NUMCP;LIBCP"
-            && accountLines.Any(line => line == "411CAMBUS*L;CAMBUS LASSALLE MASSEUBE"),
-            "Le fichier des caractéristiques comptes doit contenir les clients au format Oxygène.");
+        var accountHeader = accountLines[0].Split(';');
+        var accountClient = accountLines.Skip(1).Select(line => line.Split(';'))
+            .Single(row => row[0] == "411CAMBUS*L");
+        Check(accountHeader.Length == 56 && accountHeader[0] == "NUMCP" && accountHeader[^1] == "PARTICU"
+            && accountClient.Length == 56 && accountClient[2] == "CAMBUS LASSALLE MASSEUBE"
+            && accountClient[4] == "N" && accountClient[5] == "N" && accountClient[6] == "O"
+            && AccountingExportService.AccountsFileName == "COMPT.CSV",
+            "Le fichier COMPT.CSV doit utiliser le format complet Oxygène du client.");
     }
 
     private static void VerifyArticleFields(ClientRepository clients, ArticleRepository articles, VatRateRepository vats)

@@ -19,7 +19,7 @@ public sealed class MainForm : Form
     private readonly Label _status = new() { AutoSize = true, ForeColor = Color.FromArgb(80, 255, 135) };
     private readonly Button _import = new()
     {
-        Text = "[ENTREE] Importer ECRIT.CSV dans Oxygène",
+        Text = "[ENTREE] Importer FEC.CSV dans Oxygène",
         AutoSize = true,
         FlatStyle = FlatStyle.Flat
     };
@@ -158,14 +158,14 @@ public sealed class MainForm : Form
         try
         {
             _import.Enabled = false;
-            var csv = OxygeneTransfer.GetCsvPath(batch.DirectoryPath);
-            OxygeneAutomation.Import(csv, executable);
+            var fec = OxygeneTransfer.GetFecPath(batch.DirectoryPath);
+            OxygeneAutomation.Import(fec, executable);
             OxygeneTransfer.MarkProcessed(batch.DirectoryPath);
             _failedImports.Remove(batch.DirectoryPath);
-            _status.Text = $"ECRIT.CSV importé : {batch}";
+            _status.Text = $"FEC.CSV importé : {batch}";
             RefreshExports();
             MessageBox.Show(this,
-                "Le fichier ECRIT.CSV a été importé directement par Oxygène.",
+                "Le fichier FEC.CSV a été importé directement par Oxygène.",
                 "Import terminé", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception exception)

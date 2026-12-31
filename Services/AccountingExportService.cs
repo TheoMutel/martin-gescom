@@ -17,7 +17,8 @@ public sealed class AccountingExportService
 {
     public const string FolderPrefix = "Compta_";
     public const string EntriesFileName = "ECRIT.CSV";
-    public const string AccountsFileName = "CARACTERISTIQUES_COMPTES.CSV";
+    public const string FecFileName = "FEC.CSV";
+    public const string AccountsFileName = "COMPT.CSV";
     public const string ManifestFileName = "manifest.json";
 
     private static readonly string[] CsvHeaders =
@@ -26,6 +27,23 @@ public sealed class AccountingExportService
         "NPIEC", "LIBEC", "MTDEB", "MTCRE", "RELET", "NIPIE", "LIBAUTO", "CB1", "CR1",
         "DE1", "ME1", "CB2", "CR2", "DE2", "ME2", "CB3", "CR3", "DE3", "ME3", "CB4",
         "CR4", "DE4", "ME4", "CB5", "CR5", "DE5", "ME5", "NIDENT", "NUMCP2"
+    ];
+    private static readonly string[] AccountHeaders =
+    [
+        "NUMCP", "CODCP", "LIBCP", "JLTRT", "CTRED", "SDFIN", "LETMA", "RABQE",
+        "GQTE1", "GQTE2", "PXMQ1", "PXMQ2", "UNITE", "CRAPP", "TPTVA", "OBSCP",
+        "CTYEC", "CTYPR", "ADRE1", "ADRE2", "CPOCP", "VILCP", "TELCP", "FAXCP",
+        "BQECP", "AGECP", "ETABL", "GUICP", "NBQCP", "RIBCP", "COTVA", "RGPAY",
+        "CDEVI", "CPOST", "CSECT", "CCRIT", "CCTRA", "CAISC", "SAANA",
+        "MONNAIE_IDENT", "LIAISON_GEST", "PIBAN", "IBAN", "BIC", "NUCEE", "TYOPE",
+        "NUMCP2", "LIBCP2", "REGION", "PAYS", "MOBILE", "EMAIL", "WEBCP", "COMMUNE",
+        "CODE_COMMUNE", "PARTICU"
+    ];
+    private static readonly string[] FecHeaders =
+    [
+        "JournalCode", "JournalLib", "EcritureNum", "EcritureDate", "CompteNum", "CompteLib",
+        "CompAuxNum", "CompAuxLib", "PieceRef", "PieceDate", "EcritureLib", "Debit", "Credit",
+        "EcritureLet", "DateLet", "ValidDate", "Montantdevise", "Idevise"
     ];
     private readonly AccountingRepository _accounting = new();
     private readonly CommercialDocumentRepository _documents = new();
@@ -36,7 +54,7 @@ public sealed class AccountingExportService
         var suffix = new string(clientCode.Trim()
             .Where(character => !char.IsWhiteSpace(character) && character is not ';' and not '\t'
                 and not '\r' and not '\n').ToArray()).ToUpperInvariant();
-        return "411" + suffix;
+        return suffix.StartsWith("411", StringComparison.OrdinalIgnoreCase) ? suffix : "411" + suffix;
     }
 
     // Écritures d'un document validé : client au débit (TTC), ventes et TVA au crédit ; inverse pour un avoir.
@@ -135,13 +153,14 @@ public sealed class AccountingExportService
         System.IO.Directory.CreateDirectory(directory);
         var encoding = Encoding.Latin1;
         File.WriteAllText(Path.Combine(directory, EntriesFileName), FormatOxygeneCsv(entries), encoding);
+        File.WriteAllText(Path.Combine(directory, FecFileName), FormatFec(entries), encoding);
         File.WriteAllText(Path.Combine(directory, AccountsFileName),
             FormatAccountCharacteristics(documents, entries), encoding);
         File.WriteAllText(Path.Combine(directory, ManifestFileName), JsonSerializer.Serialize(new
         {
             createdAt = DateTime.Now,
-            format = "Oxygène CSV",
-            files = new[] { EntriesFileName, AccountsFileName },
+            format = "FEC + Oxygène CSV",
+            files = new[] { FecFileName, EntriesFileName, AccountsFileName },
             documents = documents.Count,
             entries = entries.Count,
             from = documents.Min(d => d.Date),
@@ -159,6 +178,40 @@ public sealed class AccountingExportService
 
     public static string FormatEntries(IEnumerable<AccountingEntry> entries) => FormatOxygeneCsv(entries);
 
+    public static string FormatFec(IEnumerable<AccountingEntry> entries)
+    {
+        var builder = new StringBuilder(string.Join('|', FecHeaders)).Append("\r\n");
+        foreach (var entry in entries)
+        {
+            var row = Enumerable.Repeat(string.Empty, FecHeaders.Length).ToArray();
+            row[0] = CleanFec(entry.Journal);
+            row[1] = "Ventes";
+            row[2] = entry.InternalPiece > 0
+                ? entry.InternalPiece.ToString(CultureInfo.InvariantCulture)
+                : CleanFec(entry.Piece);
+            row[3] = entry.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            row[4] = CleanFec(entry.Account);
+            row[5] = CleanFec(FecAccountLabel(entry));
+            row[8] = CleanFec(entry.Piece);
+            row[9] = row[3];
+            row[10] = CleanFec(entry.Label);
+            row[11] = FecAmount(entry.Debit);
+            row[12] = FecAmount(entry.Credit);
+            row[15] = row[3];
+            builder.Append(string.Join('|', row)).Append("\r\n");
+        }
+        return builder.ToString();
+    }
+
+    private static string FecAccountLabel(AccountingEntry entry)
+    {
+        if (entry.IsThirdParty)
+            return entry.Label;
+        if (entry.Account.StartsWith("445", StringComparison.Ordinal))
+            return "TVA collectée";
+        return SalesAccount.All.FirstOrDefault(account => account.Code == entry.Account)?.Label ?? entry.Account;
+    }
+
     public static string FormatAccountCharacteristics(
         IEnumerable<CommercialDocument> documents,
         IEnumerable<AccountingEntry>? entries = null)
@@ -175,14 +228,34 @@ public sealed class AccountingExportService
             .OrderBy(account => account, StringComparer.Ordinal)
             .ToList() ?? clients.Keys.OrderBy(account => account, StringComparer.Ordinal).ToList();
 
-        var builder = new StringBuilder("NUMCP;LIBCP\r\n");
+        var builder = new StringBuilder(string.Join(';', AccountHeaders)).Append("\r\n");
         foreach (var account in accounts)
         {
             var label = clients.TryGetValue(account, out var client)
                 ? client.Name
                 : SalesAccount.All.FirstOrDefault(item => item.Code == account)?.Label
                     ?? (account.StartsWith("445", StringComparison.Ordinal) ? "TVA collectée" : account);
-            builder.Append(Clean(account)).Append(';').Append(Clean(label)).Append("\r\n");
+            var row = Enumerable.Repeat(string.Empty, AccountHeaders.Length).ToArray();
+            row[0] = Clean(account);
+            row[1] = Clean(label.Length <= 15 ? label : label[..15]);
+            row[2] = Clean(label);
+            row[4] = "N";
+            row[5] = "N";
+            row[36] = "N";
+            if (client is not null)
+            {
+                row[6] = "O";
+                row[18] = Clean(client.Address);
+                row[20] = Clean(client.PostalCode);
+                row[21] = Clean(client.City);
+                row[22] = Clean(client.Phone);
+                row[23] = Clean(client.Fax);
+                row[42] = Clean(client.Iban);
+                row[44] = Clean(client.VatNumber);
+                row[50] = Clean(client.MobilePhone);
+                row[51] = Clean(client.Email);
+            }
+            builder.Append(string.Join(';', row)).Append("\r\n");
         }
         return builder.ToString();
     }
@@ -202,9 +275,10 @@ public sealed class AccountingExportService
             row[9] = Clean(entry.Label);
             row[10] = Amount(entry.Debit);
             row[11] = Amount(entry.Credit);
+            row[13] = entry.InternalPiece > 0 ? entry.InternalPiece.ToString(CultureInfo.InvariantCulture) : string.Empty;
             if (entry.IsThirdParty)
             {
-                row[17] = entry.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+                row[17] = (entry.DueDate ?? entry.Date).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
                 row[18] = Amount(entry.Debit + entry.Credit);
             }
             builder.Append(string.Join(';', row)).Append("\r\n");
@@ -224,7 +298,9 @@ public sealed class AccountingExportService
         Label = label,
         Debit = debitSide == (amount >= 0) ? Math.Abs(amount) : 0,
         Credit = debitSide != (amount >= 0) ? Math.Abs(amount) : 0,
-        IsThirdParty = isThirdParty
+        IsThirdParty = isThirdParty,
+        InternalPiece = document.Id,
+        DueDate = new DateTime(document.Date.Year, document.Date.Month, 1).AddMonths(2).AddDays(-1)
     };
 
     private static void Add(SortedDictionary<string, decimal> totals, string account, decimal amount)
@@ -270,8 +346,15 @@ public sealed class AccountingExportService
     }
 
     private static string Amount(decimal value) =>
-        value.ToString("0.00", CultureInfo.GetCultureInfo("fr-FR"));
+        value.ToString("#,0.00", CultureInfo.GetCultureInfo("fr-FR"))
+            .Replace('\u00A0', ' ').Replace('\u202F', ' ');
+
+    private static string FecAmount(decimal value) =>
+        value.ToString("0.00", CultureInfo.InvariantCulture);
 
     private static string Clean(string value) =>
         value.Replace(';', ',').Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+
+    private static string CleanFec(string value) =>
+        value.Replace('|', '/').Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
 }

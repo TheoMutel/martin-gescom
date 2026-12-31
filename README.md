@@ -1,6 +1,15 @@
-# MARTIN GESCOM
+# MARTIN GESCOM 3
 
 MARTIN GESCOM est une application Windows locale de gestion commerciale, pensée pour une utilisation au clavier et distribuée sous forme d'un exécutable autonome. Elle gère les clients, les articles, les factures, les bons de livraison, les devis, les avoirs, les ventes comptant, les PDF et la liaison comptable Oxygène.
+
+## Version 3 : Import Oxygène
+
+- Export FEC standard en 18 colonnes avec séparateur `PIPE`, tout en conservant le journal `VE`.
+- Conversion automatique des anciens lots `ECRIT.CSV` vers `FEC.CSV`.
+- Sélection directe du format **Import écritures format FEC** dans Oxygène 11.06.
+- Validation automatique des étapes Oxygène : exécution, confirmation, popup de quantité, compte-rendu final et confirmation d'import.
+- Le marqueur `.traite` n'est créé qu'après la fin réelle de l'import Oxygène.
+- `ECRIT.CSV` et `COMPT.CSV` restent présents pour compatibilité et référence.
 
 ## Fonctionnalités
 
@@ -116,9 +125,20 @@ Compta_aaaa-MM-jj_HH-mm-ss\
 
 avec :
 
+- `FEC.CSV` : fichier des écritures comptables au format FEC standard ;
 - `ECRIT.CSV` : écritures Oxygène ;
-- `CARACTERISTIQUES_COMPTES.CSV` : comptes au format `NUMCP;LIBCP` ;
+- `COMPT.CSV` : plan comptable au format complet Oxygène (56 colonnes) ;
 - `manifest.json` : métadonnées de l'export.
+
+Format `FEC.CSV` :
+
+- 18 colonnes standard, de `JournalCode` à `Idevise` ;
+- séparateur `|` ;
+- journal `VE` ;
+- dates `yyyyMMdd` ;
+- décimales avec point ;
+- encodage Latin-1 ;
+- fin de ligne CRLF.
 
 Format `ECRIT.CSV` :
 
@@ -134,11 +154,12 @@ Les factures passent au débit du compte client `411 + code client`, puis au cr�
 
 ### Import automatique dans Oxygène
 
-L'outil autonome [Tools/OxygeneUsbImport](./Tools/OxygeneUsbImport) se copie à la racine de la clé USB. Il détecte les dossiers `Compta_*`, ouvre Oxygène, sélectionne **Import écritures format OXYGENE 1 fichier**, renseigne `ECRIT.CSV` et lance l'import.
+L'outil autonome [Tools/OxygeneUsbImport](./Tools/OxygeneUsbImport) se copie à la racine de la clé USB. Il détecte les dossiers `Compta_*`, ouvre Oxygène, sélectionne **Import écritures format FEC**, renseigne `FEC.CSV` en mode `PIPE` et lance l'import. Ce format crée ou met à jour les comptes à partir du FEC. Pour un ancien lot ne contenant que `ECRIT.CSV`, il génère automatiquement `FEC.CSV` avant l'import.
 
-`CARACTERISTIQUES_COMPTES.CSV` reste dans le lot pour documenter les comptes attendus. Si les comptes n'existent pas encore dans Oxygène, ils doivent être créés ou importés séparément avec le format **Import plan comptable format OXYGENE**.
+`COMPT.CSV` reste dans le lot comme référence complète du plan comptable ; le format FEC gère directement la création des comptes lors de l'import des écritures.
 
 Une fois l'import terminé, `.traite` est ajouté au dossier pour empêcher le double import.
+L'outil attend également la confirmation finale « L'importation est terminée » avant d'afficher son propre message de réussite.
 
 ```powershell
 dotnet publish .\Tools\OxygeneUsbImport\OxygeneUsbImport.csproj `
@@ -199,14 +220,15 @@ Les releases utilisées par la mise à jour sont construites par [.github/workfl
 Publication par tag :
 
 ```powershell
-git tag v2.0.1
-git push origin v2.0.1
+git tag v3.0.0
+git push origin v3.0.0
 ```
 
 Le workflow produit :
 
 - `MARTIN-GESCOM-win-x64.zip` ;
-- `MARTIN-GESCOM-win-x64.sha256`.
+- `MARTIN-GESCOM-win-x64.sha256` ;
+- `OxygeneUsbImport-win-x64.zip`.
 
 Une publication manuelle est également possible depuis GitHub Actions avec le champ `version`.
 
